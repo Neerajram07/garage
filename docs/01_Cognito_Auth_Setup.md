@@ -71,12 +71,28 @@ TABLE_NAME = os.environ['DYNAMODB_TABLE_NAME']
 def lambda_handler(event, context):
     user_attributes = event['request']['userAttributes']
 
-    sub         = user_attributes.get('sub', '')
-    email       = user_attributes.get('email', '')
-    name        = user_attributes.get('name', 'Unknown')
-    workshop_id = user_attributes.get('custom:workshop_id', 'WS_UNASSIGNED')
-    role        = user_attributes.get('custom:role', 'Staff')
-    now         = datetime.now(timezone.utc).isoformat()
+    sub   = user_attributes.get('sub', '')
+    email = user_attributes.get('email', '')
+
+    # --- Name: read from what user typed on the Reset Password page ---
+    # Cognito stores it under 'name' after the challenge response is submitted
+    name = user_attributes.get('name', '').strip()
+    if not name or name.lower() in ('unknown', 'cognito:default_val', ''):
+        name = email.split('@')[0]  # fallback: use part before @ if name missing
+
+    # --- Workshop ID: use existing (for staff users) or auto-generate (for first admin) ---
+    workshop_id = user_attributes.get('custom:workshop_id', '').strip()
+    if not workshop_id or workshop_id == 'WS_UNASSIGNED':
+        import uuid
+        workshop_id = 'WS' + str(uuid.uuid4()).replace('-', '')[:8].upper()
+        print(f'Auto-generated workshop_id: {workshop_id}')
+
+    # --- Role: use existing (for staff) or default to Admin (for first onboarding) ---
+    role = user_attributes.get('custom:role', '').strip()
+    if not role or role == 'Staff':
+        role = 'Admin'
+
+    now = datetime.now(timezone.utc).isoformat()
 
     item = {
         'PK':          {'S': f'WORKSHOP#{workshop_id}'},
@@ -99,14 +115,13 @@ def lambda_handler(event, context):
             Item=item,
             ConditionExpression='attribute_not_exists(PK)'  # Prevent overwrite
         )
-        print(f'User {sub} synced to DynamoDB successfully.')
+        print(f'User {sub} ({email}) synced → WORKSHOP#{workshop_id} | Role: {role}')
     except ClientError as e:
-        # If user already exists, skip silently — this is safe
         if e.response['Error']['Code'] != 'ConditionalCheckFailedException':
             print(f'Error syncing user: {e}')
             raise
 
-    # IMPORTANT: Always return the event object unchanged, or Cognito will fail
+    # IMPORTANT: Always return event unchanged or Cognito will fail the login
     return event
 ```
 
