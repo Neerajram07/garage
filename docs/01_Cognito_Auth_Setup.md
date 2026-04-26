@@ -51,7 +51,7 @@ Before starting, make sure you have:
 2. Select **Author from scratch**.
 3. Fill in the details:
    - **Function name:** `fn-SyncUserToDynamo`
-   - **Runtime:** `Node.js 20.x`
+   - **Runtime:** `Python 3.12`
    - **Architecture:** `x86_64`
 4. Under "Permissions":
    - Select **Use an existing role**
@@ -59,51 +59,55 @@ Before starting, make sure you have:
 5. Click **Create function**.
 6. You will land on the function's code editor. **Replace the entire default code** with this:
 
-```javascript
-import { DynamoDBClient, PutItemCommand } from "@aws-sdk/client-dynamodb";
+```python
+import boto3
+import os
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
 
-const client = new DynamoDBClient({ region: process.env.AWS_REGION });
-const TABLE_NAME = process.env.DYNAMODB_TABLE_NAME;
+dynamodb = boto3.client('dynamodb', region_name=os.environ['AWS_REGION'])
+TABLE_NAME = os.environ['DYNAMODB_TABLE_NAME']
 
-export const handler = async (event) => {
-  const { sub, email, name } = event.request.userAttributes;
-  const workshopId = event.request.userAttributes["custom:workshop_id"] || "WS_UNASSIGNED";
-  const role = event.request.userAttributes["custom:role"] || "Staff";
-  const now = new Date().toISOString();
+def lambda_handler(event, context):
+    user_attributes = event['request']['userAttributes']
 
-  const params = {
-    TableName: TABLE_NAME,
-    Item: {
-      PK:           { S: `WORKSHOP#${workshopId}` },
-      SK:           { S: `USER#${sub}` },
-      GSI1_PK:      { S: `USER#${sub}` },
-      GSI1_SK:      { S: "#PROFILE" },
-      entity_type:  { S: "USER" },
-      cognito_sub:  { S: sub },
-      email:        { S: email },
-      name:         { S: name || "Unknown" },
-      role:         { S: role },
-      workshop_id:  { S: workshopId },
-      status:       { S: "Active" },
-      created_at:   { S: now },
-    },
-    ConditionExpression: "attribute_not_exists(PK)", // Prevent overwrite
-  };
+    sub         = user_attributes.get('sub', '')
+    email       = user_attributes.get('email', '')
+    name        = user_attributes.get('name', 'Unknown')
+    workshop_id = user_attributes.get('custom:workshop_id', 'WS_UNASSIGNED')
+    role        = user_attributes.get('custom:role', 'Staff')
+    now         = datetime.now(timezone.utc).isoformat()
 
-  try {
-    await client.send(new PutItemCommand(params));
-    console.log(`User ${sub} synced to DynamoDB successfully.`);
-  } catch (err) {
-    // ConditionExpression fails silently if user already exists — that is safe
-    if (err.name !== "ConditionalCheckFailedException") {
-      console.error("Error syncing user:", err);
-      throw err;
+    item = {
+        'PK':          {'S': f'WORKSHOP#{workshop_id}'},
+        'SK':          {'S': f'USER#{sub}'},
+        'GSI1_PK':     {'S': f'USER#{sub}'},
+        'GSI1_SK':     {'S': '#PROFILE'},
+        'entity_type': {'S': 'USER'},
+        'cognito_sub': {'S': sub},
+        'email':       {'S': email},
+        'name':        {'S': name},
+        'role':        {'S': role},
+        'workshop_id': {'S': workshop_id},
+        'status':      {'S': 'Active'},
+        'created_at':  {'S': now},
     }
-  }
 
-  // IMPORTANT: Always return the event object unchanged, or Cognito will fail
-  return event;
-};
+    try:
+        dynamodb.put_item(
+            TableName=TABLE_NAME,
+            Item=item,
+            ConditionExpression='attribute_not_exists(PK)'  # Prevent overwrite
+        )
+        print(f'User {sub} synced to DynamoDB successfully.')
+    except ClientError as e:
+        # If user already exists, skip silently — this is safe
+        if e.response['Error']['Code'] != 'ConditionalCheckFailedException':
+            print(f'Error syncing user: {e}')
+            raise
+
+    # IMPORTANT: Always return the event object unchanged, or Cognito will fail
+    return event
 ```
 
 7. After pasting the code, click **Deploy** (orange button).
