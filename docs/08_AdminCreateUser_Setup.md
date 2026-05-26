@@ -1,0 +1,486 @@
+# MODULE 8: Admin Create User — Complete Setup Guide
+## How Employee Accounts Are Created | Cognito + DynamoDB Flow
+
+> **Region:** `ap-south-2`
+> **Function Name:** `fn-AdminCreateUser`
+> **Table:** `MotoCultData`
+
+---
+
+# PART 1: The Big Question — Why Cognito?
+
+## Without Cognito — What Would Happen?
+
+If you didn't use Cognito, you would have to build:
+- ❌ Your own login page with username/password storage
+- ❌ Your own password hashing (bcrypt, etc.)
+- ❌ Your own JWT token generation and validation
+- ❌ Your own password reset flow
+- ❌ Your own session management
+- ❌ Your own security — if done wrong, gets hacked
+
+**This is thousands of lines of code and a massive security risk.**
+
+## With Cognito — What You Get for Free
+
+- ✅ Secure password storage (AWS manages it, you never see it)
+- ✅ JWT tokens that API Gateway validates automatically
+- ✅ Temporary password + force-change on first login
+- ✅ Password reset via email (built-in)
+- ✅ Brute-force protection built in
+- ✅ MFA support if you ever need it
+
+> **Cognito IS the employee credentials system. There is no alternative.**
+
+---
+
+# PART 2: How Employee Creation Works — Step by Step
+
+## The Full Flow (Read This Carefully)
+
+```
+ADMIN (logged in to the app)
+    │
+    │  Fills in: Name, Email, Role, Workshop
+    │  Clicks "Create Employee"
+    ▼
+Angular App  →  POST /admin/users  →  API Gateway
+                                          │
+                                          │  Validates Admin's JWT token
+                                          ▼
+                                    fn-AdminCreateUser (Lambda)
+                                          │
+                              ┌───────────┴──────────────┐
+                              │                          │
+                              ▼                          ▼
+                        Cognito                    MotoCultData
+                   Creates user account          Writes USER# record
+                   Generates temp password       (name, role, workshop)
+                   Sends email to employee
+                              │
+                              ▼
+                    Employee receives email:
+                    "Your temp password is: Welcome@1234!"
+                              │
+                              ▼
+                    Employee logs in for first time
+                              │
+                              ▼
+                    Cognito forces password change
+                              │
+                              ▼
+                    Employee sets their own password
+                              │
+                              ▼
+                    ✅ Employee is fully active
+```
+
+---
+
+## What the Employee Receives
+
+When Admin creates an employee, the employee gets an email like this:
+
+```
+From: noreply@verificationemail.com
+To: ravi@themotocult.com
+
+Your account has been created for The Moto Cult garage app.
+
+Username:          ravi@themotocult.com
+Temporary Password: Welcome@1234!
+
+Please login and change your password immediately.
+Login URL: https://your-app.com/login
+```
+
+> **Note:** The email content can be customized in Cognito → User Pool → Messaging.
+
+---
+
+## Two Things Happen When Admin Creates an Employee
+
+| # | Where | What |
+|---|---|---|
+| 1 | **Cognito** | User account created with temp password — this is the LOGIN credential |
+| 2 | **MotoCultData** | `USER#<cognitoSub>` record written — this stores name, role, workshop |
+
+Both must happen. If only Cognito is created but DynamoDB fails, the employee can log in but the app won't know their role or workshop.
+
+---
+
+# PART 3: The Lambda Function — `fn-AdminCreateUser`
+
+## Create the Function
+
+1. AWS Console → **Lambda** → **Create function**
+2. Settings:
+
+   | Field | Value |
+   |---|---|
+   | Function name | `fn-AdminCreateUser` |
+   | Runtime | Python 3.12 |
+   | Architecture | x86_64 |
+   | Permissions | Use existing role → `gms-lambda-execution-role` |
+
+3. Click **Create function**
+
+---
+
+## Environment Variables
+
+Go to **Configuration** → **Environment variables** → **Edit** → Add:
+
+| Key | Value |
+|---|---|
+| `REGION` | `ap-south-2` |
+| `DYNAMODB_TABLE_NAME` | `MotoCultData` |
+| `COGNITO_USER_POOL_ID` | `ap-south-2_XXXXXXXXX` *(your actual pool ID)* |
+
+---
+
+## The Code
+
+Paste this into the Lambda code editor and click **Deploy**:
+
+```python
+import boto3
+import os
+import json
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+# Two clients: one for Cognito, one for DynamoDB
+cognito  = boto3.client('cognito-idp', region_name=os.environ['REGION'])
+dynamodb = boto3.resource('dynamodb',  region_name=os.environ['REGION'])
+table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+
+USER_POOL_ID  = os.environ['COGNITO_USER_POOL_ID']
+ALLOWED_ROLES = ['Admin', 'ServiceAdvisor', 'Technician', 'Receptionist']
+
+HEADERS = {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+}
+
+def lambda_handler(event, context):
+    try:
+        # ── Step 1: Verify the caller is an Admin ───────────────────────────
+        claims      = event['requestContext']['authorizer']['claims']
+        workshop_id = claims.get('custom:workshop_id', '')
+        caller_role = claims.get('custom:role', '')
+        caller_sub  = claims.get('sub', '')
+
+        if not workshop_id:
+            return respond(403, {'message': 'workshop_id missing from token', 'code': 'FORBIDDEN'})
+
+        if caller_role.lower() != 'admin':
+            return respond(403, {'message': 'Only Admin can create users', 'code': 'FORBIDDEN'})
+
+        # ── Step 2: Read and validate the request body ──────────────────────
+        body   = json.loads(event.get('body', '{}'))
+        errors = {}
+
+        if not body.get('email'):
+            errors['email'] = ['email is required']
+        if not body.get('name'):
+            errors['name']  = ['name is required']
+        if not body.get('role'):
+            errors['role']  = ['role is required']
+        elif body['role'] not in ALLOWED_ROLES:
+            errors['role']  = [f"role must be one of: {ALLOWED_ROLES}"]
+        if not body.get('monthlySalary'):
+            errors['monthlySalary'] = ['monthlySalary is required']
+        else:
+            try:
+                salary = float(body['monthlySalary'])
+                if salary <= 0:
+                    errors['monthlySalary'] = ['monthlySalary must be greater than 0']
+            except (ValueError, TypeError):
+                errors['monthlySalary'] = ['monthlySalary must be a number']
+
+        if errors:
+            return respond(400, {
+                'message': 'Validation failed',
+                'code':    'VALIDATION_ERROR',
+                'details': errors
+            })
+
+        email          = body['email'].strip().lower()
+        name           = body['name'].strip()
+        role           = body['role']
+        monthly_salary = float(body['monthlySalary'])
+        mobile_no      = body.get('mobileNo', '')
+
+        # ── Step 3: Create user in Cognito ──────────────────────────────────
+        # This creates the LOGIN CREDENTIALS for the employee
+        try:
+            cognito_response = cognito.admin_create_user(
+                UserPoolId=USER_POOL_ID,
+                Username=email,                        # Email is the username
+                TemporaryPassword='Welcome@1234!',     # Employee must change this on first login
+                MessageAction='RESEND',                # Sends the welcome email automatically
+                UserAttributes=[
+                    {'Name': 'email',              'Value': email},
+                    {'Name': 'name',               'Value': name},
+                    {'Name': 'email_verified',     'Value': 'true'},
+                    {'Name': 'custom:workshop_id', 'Value': workshop_id},
+                    {'Name': 'custom:role',        'Value': role},
+                ]
+            )
+            cognito_user = cognito_response['User']
+            cognito_sub  = next(
+                (attr['Value'] for attr in cognito_user['Attributes'] if attr['Name'] == 'sub'),
+                None
+            )
+            cognito_status = cognito_user['UserStatus']  # Will be FORCE_CHANGE_PASSWORD
+
+        except ClientError as e:
+            error_code = e.response['Error']['Code']
+
+            if error_code == 'UsernameExistsException':
+                return respond(409, {
+                    'message': f'An account with email {email} already exists',
+                    'code':    'USER_ALREADY_EXISTS'
+                })
+
+            if error_code == 'InvalidPasswordException':
+                return respond(400, {
+                    'message': 'Temporary password does not meet Cognito policy requirements',
+                    'code':    'INVALID_PASSWORD'
+                })
+
+            print(f'Cognito error creating user: {e}')
+            return respond(500, {'message': 'Failed to create user in Cognito', 'code': 'COGNITO_ERROR'})
+
+        # ── Step 4: Write the USER record to DynamoDB ───────────────────────
+        # This stores the employee's profile (name, role, salary, workshop)
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            table.put_item(Item={
+                'PK':             f'WORKSHOP#{workshop_id}',
+                'SK':             f'USER#{cognito_sub}',
+                'GSI1_PK':        f'USER#{cognito_sub}',
+                'GSI1_SK':        '#PROFILE',
+                'entity_type':    'USER',
+                'cognito_sub':    cognito_sub,
+                'email':          email,
+                'name':           name,
+                'role':           role,
+                'workshop_id':    workshop_id,
+                'monthly_salary': monthly_salary,
+                'mobile_no':      mobile_no,
+                'status':         'Active',
+                'created_by':     caller_sub,
+                'created_at':     now,
+                'updated_at':     now,
+            })
+        except ClientError as e:
+            # IMPORTANT: If DynamoDB write fails, rollback by deleting the Cognito user
+            print(f'DynamoDB write failed: {e}. Rolling back Cognito user creation.')
+            try:
+                cognito.admin_delete_user(UserPoolId=USER_POOL_ID, Username=email)
+                print(f'Cognito user {email} rolled back successfully.')
+            except Exception as rollback_error:
+                print(f'Rollback failed: {rollback_error}')
+
+            return respond(500, {'message': 'Failed to save user profile. Please try again.', 'code': 'DB_ERROR'})
+
+        # ── Step 5: Return success ──────────────────────────────────────────
+        return respond(201, {
+            'message':       'Employee created successfully',
+            'employeeId':    cognito_sub,
+            'email':         email,
+            'name':          name,
+            'role':          role,
+            'monthlySalary': monthly_salary,
+            'workshopId':    workshop_id,
+            'cognitoStatus': cognito_status,   # FORCE_CHANGE_PASSWORD
+            'createdAt':     now,
+            'note':          f'A welcome email with temporary password has been sent to {email}'
+        })
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {
+        'statusCode': status_code,
+        'headers':    HEADERS,
+        'body':       json.dumps(body, default=str),
+    }
+```
+
+---
+
+# PART 4: What Happens Behind the Scenes
+
+## When Admin Submits the Form
+
+```
+Admin sends:
+{
+  "email":         "ravi@themotocult.com",
+  "name":          "Ravi Kumar",
+  "role":          "Technician",
+  "monthlySalary": 15000,
+  "mobileNo":      "9876543210"
+}
+```
+
+## Lambda Does These 4 Things in Order
+
+```
+Step 1 — Verify Admin's token
+         → Reads custom:role from JWT → must be "Admin"
+         → If not Admin → returns 403 immediately
+
+Step 2 — Validate the request body
+         → email, name, role, monthlySalary all present?
+         → role must be Admin/ServiceAdvisor/Technician/Receptionist
+         → salary must be > 0
+         → If invalid → returns 400 with field-level errors
+
+Step 3 — Create in Cognito
+         → Calls AWS Cognito admin_create_user API
+         → Cognito creates account with email as username
+         → Temporary password = Welcome@1234!
+         → Sends welcome email to ravi@themotocult.com
+         → Cognito status = FORCE_CHANGE_PASSWORD
+
+Step 4 — Save to DynamoDB
+         → Writes USER# record with name, role, salary, workshop
+         → If this fails → ROLLS BACK the Cognito user (very important)
+
+Step 5 — Returns success with employee details
+```
+
+## The Response Admin Gets
+
+```json
+{
+  "message":       "Employee created successfully",
+  "employeeId":    "a1b2c3d4-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "email":         "ravi@themotocult.com",
+  "name":          "Ravi Kumar",
+  "role":          "Technician",
+  "monthlySalary": 15000,
+  "workshopId":    "WS001",
+  "cognitoStatus": "FORCE_CHANGE_PASSWORD",
+  "note":          "A welcome email with temporary password has been sent to ravi@themotocult.com"
+}
+```
+
+---
+
+# PART 5: What the Employee Experiences
+
+```
+Day 1:
+Employee gets email →  Username: ravi@themotocult.com
+                        Password: Welcome@1234!
+
+Employee opens app → Logs in with temp password
+                   → App shows "Change Password" screen (forced by Cognito)
+                   → Employee sets new password: "MySecret@789!"
+                   → ✅ Employee is now fully logged in
+
+From Day 2 onwards:
+Employee logs in with their own password every time.
+If forgotten → clicks "Forgot Password" → gets reset email from Cognito.
+```
+
+---
+
+# PART 6: Error Scenarios
+
+| Situation | What Happens |
+|---|---|
+| Admin tries to create user (not Admin role) | `403` — Only Admin can create users |
+| Email already exists in Cognito | `409` — Account with this email already exists |
+| Missing required fields | `400` — Lists exactly which fields are missing |
+| Salary = 0 or negative | `400` — monthlySalary must be greater than 0 |
+| Cognito created but DynamoDB fails | Lambda **rolls back** the Cognito user → `500` — Try again |
+| Invalid role value | `400` — Must be one of: [Admin, ServiceAdvisor, Technician, Receptionist] |
+
+---
+
+# PART 7: API Gateway Setup
+
+## Route to Create
+
+| Field | Value |
+|---|---|
+| Resource | `/admin/users` |
+| Method | `POST` |
+| Lambda | `fn-AdminCreateUser` |
+| Authorization | `CognitoAuthorizer` |
+
+## Request Body Schema
+
+```json
+{
+  "email":         "ravi@themotocult.com",
+  "name":          "Ravi Kumar",
+  "role":          "Technician",
+  "monthlySalary": 15000,
+  "mobileNo":      "9876543210"
+}
+```
+
+---
+
+# PART 8: Test in Lambda Console
+
+Go to Lambda → `fn-AdminCreateUser` → **Test** tab → Create event:
+
+```json
+{
+  "requestContext": {
+    "authorizer": {
+      "claims": {
+        "sub":                 "admin-cognito-sub",
+        "custom:workshop_id":  "WS001",
+        "custom:role":         "Admin"
+      }
+    }
+  },
+  "queryStringParameters": null,
+  "pathParameters":        null,
+  "body": "{\"email\": \"ravi@themotocult.com\", \"name\": \"Ravi Kumar\", \"role\": \"Technician\", \"monthlySalary\": 15000, \"mobileNo\": \"9876543210\"}"
+}
+```
+
+**Expected result:**
+```json
+{
+  "statusCode": 201,
+  "body": {
+    "message":       "Employee created successfully",
+    "email":         "ravi@themotocult.com",
+    "cognitoStatus": "FORCE_CHANGE_PASSWORD"
+  }
+}
+```
+
+**Then verify:**
+1. AWS Console → **Cognito** → `GarageUserPool` → **Users** → `ravi@themotocult.com` should appear with status `FORCE_CHANGE_PASSWORD` ✅
+2. AWS Console → **DynamoDB** → `MotoCultData` → Explore items → Filter `PK = WORKSHOP#WS001` → Look for `SK = USER#<sub>` ✅
+
+---
+
+# PART 9: Summary — Cognito vs DynamoDB Roles
+
+| | Cognito | DynamoDB (MotoCultData) |
+|---|---|---|
+| **Stores** | Email, password (hashed), custom attributes | Name, role, salary, mobile, workshop |
+| **Used for** | Logging in, JWT token generation | App features, payroll, role checks |
+| **Who manages it** | AWS (fully managed) | Your Lambda functions |
+| **Can you see the password?** | ❌ Never — AWS only | ❌ Password not stored here |
+| **What's the employee ID?** | `sub` (UUID from Cognito) | `SK = USER#<sub>` (same ID used as key) |
+
+> **The `sub` (Cognito's unique user ID) is the bridge** — it's stored in both Cognito AND DynamoDB, linking the login account to the profile.
