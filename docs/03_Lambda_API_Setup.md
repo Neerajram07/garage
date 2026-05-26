@@ -10,7 +10,7 @@
 ## Pre-requisite Check
 
 - [ ] Module 1 done: Cognito `GarageUserPool` + `fn-SyncUserToDynamo` trigger working
-- [ ] Module 2 done: DynamoDB `AutoroxData` table with GSI1 + GSI2 created
+- [ ] Module 2 done: DynamoDB `MotoCultData` table with GSI1 + GSI2 created
 - [ ] Workshop root record `WORKSHOP#WS001` inserted in DynamoDB
 - [ ] You have your **User Pool ID** and **App Client ID** saved
 
@@ -61,7 +61,7 @@ import json
 import uuid
 from botocore.exceptions import ClientError
 
-cognito = boto3.client('cognito-idp', region_name=os.environ['AWS_REGION'])
+cognito = boto3.client('cognito-idp', region_name=os.environ['REGION'])
 USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
 
 ALLOWED_ROLES = ['Admin', 'ServiceAdvisor', 'Technician', 'Receptionist']
@@ -159,9 +159,9 @@ def lambda_handler(event, context):
 
 | Key | Value |
 |---|---|
-| `AWS_REGION` | `ap-south-1` |
-| `COGNITO_USER_POOL_ID` | `<your pool id e.g. ap-south-1_XXXXX>` |
-| `DYNAMODB_TABLE_NAME` | `AutoroxData` |
+| `REGION` | `ap-south-2` |
+| `COGNITO_USER_POOL_ID` | `<your pool id e.g. ap-south-2_XXXXX>` |
+| `DYNAMODB_TABLE_NAME` | `MotoCultData` |
 
 Click **Save** → Click **Deploy**.
 
@@ -185,7 +185,7 @@ import json
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-dynamodb = boto3.resource('dynamodb', region_name=os.environ['AWS_REGION'])
+dynamodb = boto3.resource('dynamodb', region_name=os.environ['REGION'])
 table = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
 
 def lambda_handler(event, context):
@@ -233,8 +233,8 @@ def lambda_handler(event, context):
 
 | Key | Value |
 |---|---|
-| `AWS_REGION` | `ap-south-1` |
-| `DYNAMODB_TABLE_NAME` | `AutoroxData` |
+| `REGION` | `ap-south-2` |
+| `DYNAMODB_TABLE_NAME` | `MotoCultData` |
 
 Click **Save** → Click **Deploy**.
 
@@ -262,7 +262,7 @@ def lambda_handler(event, context):
     }
 ```
 
-5. Add environment variables: `AWS_REGION`, `DYNAMODB_TABLE_NAME`
+5. Add environment variables: `REGION`, `DYNAMODB_TABLE_NAME`
 6. Deploy
 
 **Functions to create:**
@@ -384,7 +384,7 @@ For each resource (e.g. `/customers`, `/jobcards`):
 4. Click **Deploy**
 5. **COPY and SAVE the Invoke URL** shown at the top — it will look like:
    ```
-   https://xxxxxxxxxx.execute-api.ap-south-1.amazonaws.com/dev
+   https://xxxxxxxxxx.execute-api.ap-south-2.amazonaws.com/dev
    ```
    This is your backend API URL for the frontend.
 

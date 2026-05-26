@@ -1,5 +1,5 @@
 # MODULE 2: DynamoDB Table Setup
-## Creating the AutoroxData Table for Login & User Management
+## Creating the MotoCultData Table for Login & User Management
 
 > **Goal of this module:** Create the DynamoDB table with the correct structure,
 > indexes (GSIs), and verify that the `fn-SyncUserToDynamo` Lambda trigger
@@ -12,7 +12,7 @@
 Before starting Module 2, confirm:
 - [ ] Module 1 is fully complete (IAM Role, Lambda, Cognito User Pool all created)
 - [ ] You have saved your **User Pool ID** and **App Client ID**
-- [ ] You know your **AWS Region** (e.g. `ap-south-1`)
+- [ ] You know your **AWS Region** — this project uses `ap-south-2`
 
 ---
 
@@ -23,7 +23,7 @@ Before starting Module 2, confirm:
 2. **Table details:**
    | Field | Value |
    |---|---|
-   | Table name | `AutoroxData` |
+   | Table name | `MotoCultData` |
    | Partition key name | `PK` |
    | Partition key type | `String` |
    | Sort key name | `SK` |
@@ -51,7 +51,7 @@ GSIs allow you to query DynamoDB by attributes other than the PK and SK.
 We need **2 GSIs** for the login/user module.
 
 ### How to add a GSI:
-1. Click on your `AutoroxData` table.
+1. Click on your `MotoCultData` table.
 2. Go to the **Indexes** tab.
 3. Click **Create index**.
 
@@ -94,7 +94,7 @@ Click **Create index**. Wait for status to become **Active**.
 After creation, your table should look like this:
 
 ```
-Table: AutoroxData
+Table: MotoCultData
 ├── Primary Key
 │   ├── PK  (Partition Key - String)
 │   └── SK  (Sort Key - String)
@@ -151,7 +151,7 @@ Now we will verify the entire auth pipeline works end-to-end.
 
 ### 5.1 — Manually check if the test user from Module 1 was saved
 
-1. In DynamoDB console → click `AutoroxData` table → click **Explore table items**.
+1. In DynamoDB console → click `MotoCultData` table → click **Explore table items**.
 2. If you completed the test in Module 1 (created a test user and they received the email), but **they haven't changed the password yet**, there will be NO record yet in DynamoDB.
    - **This is expected behavior.** The trigger only fires AFTER the user changes their temporary password (Post Confirmation).
 3. You can manually write a test item to confirm the table is working:
@@ -182,8 +182,8 @@ Now we will verify the entire auth pipeline works end-to-end.
 
 1. Go to Lambda → `fn-SyncUserToDynamo` → **Configuration** tab → **Environment variables**.
 2. Confirm both are present:
-   - `DYNAMODB_TABLE_NAME` = `AutoroxData`
-   - `AWS_REGION` = `ap-south-1` (or your region)
+   - `DYNAMODB_TABLE_NAME` = `MotoCultData`
+   - `REGION` = `ap-south-2`
 
 ---
 
@@ -192,7 +192,7 @@ Now we will verify the entire auth pipeline works end-to-end.
 Before anything else works, we need a workshop record in DynamoDB.
 This acts as the "root" parent for all data in the system.
 
-1. Go to DynamoDB → `AutoroxData` → **Explore table items** → **Create item**.
+1. Go to DynamoDB → `MotoCultData` → **Explore table items** → **Create item**.
 2. Switch to **JSON view** and paste (edit the values to match your client's real info):
 
 ```json
@@ -226,7 +226,7 @@ This acts as the "root" parent for all data in the system.
 
 | Resource | Name | Status |
 |---|---|---|
-| DynamoDB Table | `AutoroxData` | ✅ Created |
+| DynamoDB Table | `MotoCultData` | ✅ Created |
 | GSI 1 | `GSI1` (GSI1_PK + GSI1_SK) | ✅ Created |
 | GSI 2 | `GSI2` (GSI2_PK + GSI2_SK) | ✅ Created |
 | Workshop Root Record | `WORKSHOP#WS001 / #METADATA` | ✅ Created |
@@ -244,7 +244,7 @@ Run through this checklist to confirm Module 1 + Module 2 are fully done:
 - [ ] App Client `GarageWebClient` created (SPA type, no client secret)
 - [ ] Post Confirmation trigger linked to `fn-SyncUserToDynamo`
 - [ ] User Pool ID and App Client ID saved securely
-- [ ] DynamoDB table `AutoroxData` created (On-Demand, PK=`PK`, SK=`SK`)
+- [ ] DynamoDB table `MotoCultData` created (On-Demand, PK=`PK`, SK=`SK`)
 - [ ] GSI1 created (`GSI1_PK` + `GSI1_SK`, Projection=All)
 - [ ] GSI2 created (`GSI2_PK` + `GSI2_SK`, Projection=All)
 - [ ] Workshop root record `WORKSHOP#WS001` inserted into the table

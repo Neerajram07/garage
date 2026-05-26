@@ -16,7 +16,7 @@
 [AWS Lambda Functions]
         |
         ▼
-[Amazon DynamoDB (AutoroxData)]
+[Amazon DynamoDB (MotoCultData)]
 
 [AWS Cognito User Pool] ──► [Post Confirmation Lambda Trigger] ──► DynamoDB
 ```
@@ -29,7 +29,7 @@ Use these **exact names** everywhere for consistency.
 
 | AWS Resource | Name to Use |
 |---|---|
-| DynamoDB Table | `AutoroxData` |
+| DynamoDB Table | `MotoCultData` |
 | DynamoDB PK | `PK` (String) |
 | DynamoDB SK | `SK` (String) |
 | DynamoDB GSI 1 | `GSI1` (GSI1_PK + GSI1_SK) |
@@ -53,7 +53,7 @@ Use these **exact names** everywhere for consistency.
 
 ## PART 2: DynamoDB — Full Table Design
 
-**Table Name:** `AutoroxData`
+**Table Name:** `MotoCultData`
 **Billing Mode:** On-Demand (Pay-per-request)
 **PK:** `PK` (String) | **SK:** `SK` (String)
 
