@@ -234,6 +234,7 @@ def lambda_handler(event, context):
                 UserPoolId=USER_POOL_ID,
                 Username=email,                        # Email is the username
                 TemporaryPassword='Welcome@1234!',     # Employee must change this on first login
+                DesiredDeliveryMediums=['EMAIL'],      # REQUIRED: Tells Cognito to send the welcome email
                 UserAttributes=[
                     {'Name': 'email',              'Value': email},
                     {'Name': 'name',               'Value': name},
@@ -498,3 +499,158 @@ Go to Lambda → `fn-AdminCreateUser` → **Test** tab → Create event:
 | **What's the employee ID?** | `sub` (UUID from Cognito) | `SK = USER#<sub>` (same ID used as key) |
 
 > **The `sub` (Cognito's unique user ID) is the bridge** — it's stored in both Cognito AND DynamoDB, linking the login account to the profile.
+
+---
+
+# PART 10: Manage App Users (Disable / Delete)
+
+When an employee leaves the company, you need to revoke their app access.
+
+### 1. fn-Admin-ToggleUserStatus
+**PATCH /admin/users/{userId}/status**
+
+> Toggles an employee's access (Active / Inactive).
+> This is safer than deleting, as it preserves their history (job cards, payroll).
+> Disabling them in Cognito instantly blocks them from logging in.
+
+```python
+import boto3
+import os
+import json
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+cognito  = boto3.client('cognito-idp', region_name=os.environ['REGION'])
+dynamodb = boto3.resource('dynamodb',  region_name=os.environ['REGION'])
+table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+
+USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        claims      = event['requestContext']['authorizer']['claims']
+        workshop_id = claims.get('custom:workshop_id', '')
+        user_role   = claims.get('custom:role', '')
+        
+        if not workshop_id:
+            return respond(403, {'message': 'workshop_id missing from token'})
+        if user_role.lower() != 'admin':
+            return respond(403, {'message': 'Access denied: Admin only'})
+
+        user_id = event['pathParameters']['userId']
+        body    = json.loads(event.get('body', '{}'))
+        
+        new_status = body.get('status')
+        if new_status not in ['Active', 'Inactive']:
+            return respond(400, {'message': 'status must be Active or Inactive'})
+
+        # 1. Fetch user from DynamoDB to get their email (username in Cognito)
+        resp = table.get_item(Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'USER#{user_id}'})
+        if 'Item' not in resp:
+            return respond(404, {'message': 'User not found'})
+            
+        email = resp['Item'].get('email')
+        if not email:
+            return respond(400, {'message': 'User has no email associated'})
+
+        # 2. Update Cognito Status
+        try:
+            if new_status == 'Inactive':
+                cognito.admin_disable_user(UserPoolId=USER_POOL_ID, Username=email)
+            else:
+                cognito.admin_enable_user(UserPoolId=USER_POOL_ID, Username=email)
+        except ClientError as e:
+            print(f"Cognito Error: {e}")
+            return respond(500, {'message': 'Failed to update user login access in Cognito'})
+
+        # 3. Update DynamoDB Status
+        now = datetime.now(timezone.utc).isoformat()
+        table.update_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'USER#{user_id}'},
+            UpdateExpression="SET #st = :s, updated_at = :u",
+            ExpressionAttributeNames={'#st': 'status'},
+            ExpressionAttributeValues={':s': new_status, ':u': now}
+        )
+
+        return respond(200, {
+            'userId': user_id,
+            'email':  email,
+            'status': new_status,
+            'message': f'User successfully marked as {new_status}'
+        })
+
+    except Exception as e:
+        print(f'Error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+```
+
+---
+
+### 2. fn-Admin-DeleteUser
+**DELETE /admin/users/{userId}**
+
+> **Warning:** This permanently deletes the user's login and profile.
+> Only use this if the user was created by mistake. If they have job cards or history, you should use the `PATCH` suspend API instead!
+
+```python
+import boto3
+import os
+import json
+from botocore.exceptions import ClientError
+
+cognito  = boto3.client('cognito-idp', region_name=os.environ['REGION'])
+dynamodb = boto3.resource('dynamodb',  region_name=os.environ['REGION'])
+table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+
+USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        claims      = event['requestContext']['authorizer']['claims']
+        workshop_id = claims.get('custom:workshop_id', '')
+        user_role   = claims.get('custom:role', '')
+        
+        if not workshop_id:
+            return respond(403, {'message': 'workshop_id missing from token'})
+        if user_role.lower() != 'admin':
+            return respond(403, {'message': 'Access denied: Admin only'})
+
+        user_id = event['pathParameters']['userId']
+
+        # 1. Fetch user to get email
+        resp = table.get_item(Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'USER#{user_id}'})
+        if 'Item' not in resp:
+            return respond(404, {'message': 'User not found'})
+            
+        email = resp['Item'].get('email')
+
+        # 2. Delete from Cognito
+        if email:
+            try:
+                cognito.admin_delete_user(UserPoolId=USER_POOL_ID, Username=email)
+            except ClientError as e:
+                # If already deleted in Cognito, ignore the error and proceed to delete from DB
+                if e.response['Error']['Code'] != 'UserNotFoundException':
+                    print(f"Cognito Error: {e}")
+                    return respond(500, {'message': 'Failed to delete user from Cognito'})
+
+        # 3. Delete from DynamoDB
+        table.delete_item(Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'USER#{user_id}'})
+
+        return respond(200, {
+            'message': 'User deleted successfully',
+            'userId':  user_id
+        })
+
+    except Exception as e:
+        print(f'Error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+```
