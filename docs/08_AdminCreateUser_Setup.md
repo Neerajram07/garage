@@ -160,6 +160,7 @@ Paste this into the Lambda code editor and click **Deploy**:
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 
@@ -222,7 +223,8 @@ def lambda_handler(event, context):
         email          = body['email'].strip().lower()
         name           = body['name'].strip()
         role           = body['role']
-        monthly_salary = float(body['monthlySalary'])
+        # Convert to Decimal for DynamoDB (boto3 doesn't accept float)
+        monthly_salary = Decimal(str(body['monthlySalary']))
         mobile_no      = body.get('mobileNo', '')
 
         # ── Step 3: Create user in Cognito ──────────────────────────────────
@@ -232,7 +234,6 @@ def lambda_handler(event, context):
                 UserPoolId=USER_POOL_ID,
                 Username=email,                        # Email is the username
                 TemporaryPassword='Welcome@1234!',     # Employee must change this on first login
-                MessageAction='RESEND',                # Sends the welcome email automatically
                 UserAttributes=[
                     {'Name': 'email',              'Value': email},
                     {'Name': 'name',               'Value': name},

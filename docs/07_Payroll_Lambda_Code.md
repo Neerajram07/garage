@@ -275,6 +275,7 @@ Multi-tenant: WS001, WS002, WS003 all share the same table but are **completely 
 import boto3
 import os
 import json
+from decimal import Decimal
 import calendar
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
@@ -472,6 +473,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 import calendar
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
@@ -622,6 +624,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -698,6 +701,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -823,6 +827,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -897,6 +902,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 import uuid
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
@@ -1041,6 +1047,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -1115,6 +1122,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 import uuid
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
@@ -1264,6 +1272,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 import calendar
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
@@ -1419,6 +1428,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 
@@ -1515,6 +1525,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 import calendar
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
@@ -1830,6 +1841,7 @@ For write endpoints replace `body` with a JSON string:
 import boto3
 import os
 import json
+from decimal import Decimal
 import uuid
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
@@ -1878,7 +1890,7 @@ def lambda_handler(event, context):
             'workshop_id':    workshop_id,
             'name':           body['name'].strip(),
             'role':           body['role'].strip(),
-            'monthly_salary': salary,
+            'monthly_salary': Decimal(str(salary)),
             'suspended':      False,
             'cognito_sub':    None,   # null until Admin promotes this employee to app user
             'created_by':     user_sub,
@@ -1940,6 +1952,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 
@@ -2008,10 +2021,10 @@ def lambda_handler(event, context):
                 else:
                     old_sal = float(employee.get('monthly_salary', 0))
                     if salary != old_sal:
-                        old_values['monthlySalary'] = old_sal
-                        new_values['monthlySalary'] = salary
+                        old_values['monthlySalary'] = Decimal(str(old_sal))
+                        new_values['monthlySalary'] = Decimal(str(salary))
                     update_expr.append('monthly_salary = :sal')
-                    expr_values[':sal'] = salary
+                    expr_values[':sal'] = Decimal(str(salary))
             except (ValueError, TypeError):
                 errors['monthlySalary'] = ['monthlySalary must be a valid number']
 
@@ -2105,6 +2118,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 
@@ -2193,6 +2207,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
@@ -2274,6 +2289,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 
@@ -2407,6 +2423,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 import calendar
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
@@ -2542,6 +2559,7 @@ def get_claims_and_validate(event):
 import boto3
 import os
 import json
+from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
