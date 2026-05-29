@@ -313,6 +313,69 @@ All data for one workshop lives under `WORKSHOP#<WorkshopID>`. This makes the sy
 
 ---
 
+### Entity 13: Attendance (Admin-Only)
+
+> **Rule:** Admin can mark or edit attendance for **any date** — today, past weeks, past months. No restriction on backdating.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| PK | `WORKSHOP#<WorkshopID>` | |
+| SK | `ATTENDANCE#<UserID>#<Date>` | e.g. `ATTENDANCE#uuid123#2026-05-20` |
+| entity_type | `ATTENDANCE` | |
+| user_id | String | Cognito Sub of staff member |
+| user_name | String | Denormalized for fast display |
+| date | String | `YYYY-MM-DD` — can be any past/present date |
+| status | String | `Present`, `Absent`, `Half Day`, `On Leave`, `Holiday` |
+| check_in | String | `HH:MM` — optional |
+| check_out | String | `HH:MM` — optional |
+| overtime_hours | Number | Extra hours worked, if any |
+| notes | String | e.g. "Applied retroactively" |
+| marked_by | String | Admin User ID who created/edited the record |
+| created_at | String | ISO-8601 timestamp of when record was saved |
+| updated_at | String | ISO-8601 timestamp of last edit |
+| GSI1_PK | `WORKSHOP#<WorkshopID>` | |
+| GSI1_SK | `ATTENDANCE#<Date>#<UserID>` | Query all staff attendance for a given date |
+| GSI2_PK | `USER#<UserID>` | |
+| GSI2_SK | `ATTENDANCE#<Date>` | Query attendance history for one staff member |
+
+---
+
+### Entity 14: Payroll (Admin-Only)
+
+> **Rule:** Admin-only. Payroll records are generated per staff member per month. Linked to attendance data.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| PK | `WORKSHOP#<WorkshopID>` | |
+| SK | `PAYROLL#<UserID>#<Month>` | e.g. `PAYROLL#uuid123#2026-05` |
+| entity_type | `PAYROLL` | |
+| user_id | String | Cognito Sub of staff member |
+| user_name | String | Denormalized |
+| month | String | `YYYY-MM` — payroll period |
+| base_salary | Number | Fixed monthly salary |
+| working_days | Number | Total working days in the month |
+| present_days | Number | Days marked Present or Half Day (0.5) |
+| absent_days | Number | Days marked Absent |
+| overtime_hours | Number | Total overtime hours in the month |
+| overtime_pay | Number | Calculated overtime payout |
+| gross_salary | Number | `(base_salary / working_days) * present_days + overtime_pay` |
+| deductions | Number | PF, ESI, advances, etc. |
+| deduction_notes | String | Breakdown of deductions |
+| net_salary | Number | `gross_salary - deductions` |
+| payment_status | String | `Pending`, `Paid`, `On Hold` |
+| payment_date | String | ISO-8601 — date salary was disbursed |
+| payment_mode | String | `Bank Transfer`, `Cash`, `Cheque`, `UPI` |
+| transaction_ref | String | UTR / cheque no / reference |
+| generated_by | String | Admin User ID |
+| created_at | String | ISO-8601 |
+| updated_at | String | ISO-8601 |
+| GSI1_PK | `WORKSHOP#<WorkshopID>` | |
+| GSI1_SK | `PAYROLL#<Month>#<UserID>` | List all payroll for a given month |
+| GSI2_PK | `USER#<UserID>` | |
+| GSI2_SK | `PAYROLL#<Month>` | Payroll history for one staff member |
+
+---
+
 ## PART 3: Lambda Functions
 
 ### Group A — Cognito Triggers
@@ -326,6 +389,8 @@ All data for one workshop lives under `WORKSHOP#<WorkshopID>`. This makes the sy
 | `fn-AdminCreateUser` | POST | `/admin/users` |
 | `fn-AdminListUsers` | GET | `/admin/users` |
 | `fn-AdminUpdateUser` | PUT | `/admin/users/{userId}` |
+| `fn-AttendanceHandler` | GET, POST, PUT | `/admin/attendance`, `/admin/attendance/{userId}/{date}` |
+| `fn-PayrollHandler` | GET, POST, PUT | `/admin/payroll`, `/admin/payroll/{userId}/{month}` |
 
 ### Group C — Core Business
 | Function | Methods | Endpoint |
@@ -351,3 +416,7 @@ All data for one workshop lives under `WORKSHOP#<WorkshopID>`. This makes the sy
 | Separate Invoice + Invoice Items | Unlimited line items |
 | `min_stock_alert` on Inventory | Ready for low-stock Lambda alerts |
 | `ROLE#<RoleName>` entity | Custom permissions per workshop |
+| `ATTENDANCE#<UserID>#<Date>` SK | Backdated entry allowed — no date restriction |
+| GSI2 on `USER#<UserID>` for Attendance | Per-staff monthly attendance history in one query |
+| `PAYROLL#<UserID>#<Month>` SK | One payroll record per staff per month, idempotent |
+| `gross_salary` formula stored on record | Audit trail — payroll locked after disbursement |
