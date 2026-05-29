@@ -82,7 +82,10 @@ All data for one workshop lives under `WORKSHOP#<WorkshopID>`. This makes the sy
 
 ---
 
-### Entity 2: Users (Staff)
+### Entity 2: Users (Staff — App Access)
+
+> These are employees who **can log in** to the app. Created via `fn-AdminCreateUser`.
+> Stored in `MotoCultData`. Has a Cognito account.
 
 | Attribute | Value | Notes |
 |---|---|---|
@@ -94,12 +97,61 @@ All data for one workshop lives under `WORKSHOP#<WorkshopID>`. This makes the sy
 | name | String | |
 | role | String | `Admin`, `ServiceAdvisor`, `Technician`, `Receptionist` |
 | mobile_no | String | |
+| monthly_salary | Number | Base salary used for payroll |
 | status | String | `Active`, `Inactive` |
+| payroll_employee_id | String | **Link to `EMPLOYEE#` in PayrollData** — set if promoted from payroll-only |
 | created_at | String | ISO-8601 |
 | GSI1_PK | `USER#<CognitoSubID>` | For fetching user by their own ID |
 | GSI1_SK | `#PROFILE` | |
 
 ---
+
+### Entity 2b: Payroll-Only Employees (No App Access)
+
+> Staff who exist **only for payroll tracking** — no Cognito account, cannot log in.
+> Stored in `PayrollData`. Created via `POST /payroll/employees`.
+> Can be **promoted** later by Admin via `fn-AdminCreateUser` with `payrollEmployeeId` field.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| PK | `WORKSHOP#<WorkshopID>` | |
+| SK | `EMPLOYEE#<EmpID>` | e.g. `EMPLOYEE#EMP-A1B2C3D4` |
+| entity_type | `PAYROLL_EMPLOYEE` | |
+| employee_id | String | e.g. `EMP-A1B2C3D4` |
+| name | String | |
+| role | String | e.g. `Technician`, `Helper`, `Cleaner` |
+| monthly_salary | Number | |
+| suspended | Boolean | `false` by default |
+| cognito_sub | String | **null until promoted** — set when Admin gives app credentials |
+| created_by | String | Admin User ID |
+| created_at | String | ISO-8601 |
+| updated_at | String | ISO-8601 |
+| GSI1_PK | `WORKSHOP#<WorkshopID>` | |
+| GSI1_SK | `EMPLOYEE#<EmpID>` | |
+
+---
+
+### Employee Lifecycle (Payroll → App User)
+
+```
+STAGE 1: Payroll-Only Employee
+  Admin: POST /payroll/employees
+  → EMPLOYEE#EMP-001 created in PayrollData
+  → No Cognito account
+  → Cannot log in
+  → Payroll/attendance tracking active ✅
+
+         (after weeks/months/years...)
+
+STAGE 2: Promotion to App User
+  Admin: POST /admin/users  with { payrollEmployeeId: "EMP-001" }
+  → Cognito account created (username + temp password)
+  → USER#<cognitoSub> created in MotoCultData
+  → EMPLOYEE#EMP-001 updated: cognito_sub = <sub>  (link set)
+  → USER#<sub> gets:  payroll_employee_id = "EMP-001" (back-link)
+  → All existing payroll history PRESERVED ✅
+  → Employee can now log in ✅
+```
 
 ### Entity 3: Customers
 

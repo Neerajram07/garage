@@ -22,14 +22,37 @@ The **Admin** is the **workshop owner or manager** — the person who:
 
 ---
 
-## Who Are the Employees?
+## Two Types of Employees in This System
 
-Employees are the **garage staff** — every person the Admin added via the `fn-AdminCreateUser` function. They are stored in `MotoCultData` as `USER#<cognitoSub>` records with roles like:
-- `Technician`
-- `ServiceAdvisor`
-- `Receptionist`
+### Type 1 — Payroll-Only Employee (No App Access)
+- Created via `POST /payroll/employees`
+- Stored in **`PayrollData`** as `EMPLOYEE#EMP-<id>`
+- **No Cognito account** — cannot log in to the app
+- Used for: daily wage helpers, cleaners, support staff, probationary workers
+- Has a `cognito_sub: null` field — stays null until promoted
+- Full payroll tracking: attendance, advances, extra payments, salary
 
-Each employee has a `monthly_salary` field (set when the Admin creates/updates them) which is the base salary used for payroll calculation.
+### Type 2 — App User (Has Login Access)
+- Created via `POST /admin/users` (`fn-AdminCreateUser`)
+- Stored in **`MotoCultData`** as `USER#<cognitoSub>` + Cognito account
+- **Can log in** to the app with email + password
+- Used for: Service Advisors, Technicians, Receptionists, Admins
+- Has a `payroll_employee_id` field that links back to their `EMPLOYEE#` record
+
+### Promotion Flow (Payroll → App User)
+```
+Ravi starts as a helper (payroll-only)
+  → POST /payroll/employees  →  EMPLOYEE#EMP-001 created
+  → Attendance + salary tracked for months
+
+6 months later, Ravi is promoted to Technician
+  → POST /admin/users  with { payrollEmployeeId: "EMP-001" }
+  → Cognito account created (email + temp password sent)
+  → USER#<sub> created in MotoCultData
+  → EMPLOYEE#EMP-001 → cognito_sub field updated (linked)
+  → All 6 months of payroll history PRESERVED ✅
+  → Ravi can now log in to the app ✅
+```
 
 ---
 
@@ -128,7 +151,8 @@ Step 4 → Admin pays each employee their Net Pay amount
 |---|---|---|
 | `GET /payroll/employees` | GET | List all employees; filter by `status=active\|suspended` |
 | `POST /payroll/employees` | POST | Create a new payroll employee (name, role, monthlySalary) |
-| `PUT /payroll/employees/{employeeId}` | PUT | Update employee name, role, or salary |
+| `PUT /payroll/employees/{employeeId}` | PUT | Update employee — writes audit record before saving |
+| `GET /payroll/employees/{employeeId}/history` | GET | Full change history for an employee (audit trail) |
 | `PATCH /payroll/employees/{employeeId}/suspension` | PATCH | Toggle suspend/reinstate employee |
 | `DELETE /payroll/employees/{employeeId}` | DELETE | Hard delete employee record |
 
@@ -1899,6 +1923,7 @@ def lambda_handler(event, context):
             'role':           body['role'].strip(),
             'monthly_salary': salary,
             'suspended':      False,
+            'cognito_sub':    None,   # null until Admin promotes this employee to app user
             'created_by':     user_sub,
             'created_at':     now,
             'updated_at':     now,
@@ -1951,6 +1976,8 @@ def get_claims_and_validate(event):
 
 > Update name, role, or monthlySalary of an existing employee.
 > Blocked if employee is suspended.
+> **Writes an audit record (`EMPAUDIT#`) BEFORE saving** — full history is preserved.
+> Salary rule: always uses current salary at time of payroll calculation (Option A).
 
 ```python
 import boto3
@@ -1970,7 +1997,7 @@ def lambda_handler(event, context):
 
         emp_id = event['pathParameters']['employeeId']
 
-        # Fetch existing employee
+        # Fetch existing employee — needed for audit snapshot
         resp = payroll_table.get_item(
             Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'}
         )
@@ -1987,24 +2014,34 @@ def lambda_handler(event, context):
         body   = json.loads(event.get('body', '{}'))
         errors = {}
 
-        update_expr   = []
-        expr_values   = {}
-        expr_names    = {}
+        update_expr = []
+        expr_values = {}
+        expr_names  = {}
+        old_values  = {}   # snapshot of fields BEFORE change
+        new_values  = {}   # snapshot of fields AFTER change
 
         if 'name' in body:
             if not body['name'].strip():
                 errors['name'] = ['name cannot be empty']
             else:
+                new_name = body['name'].strip()
+                if new_name != employee.get('name', ''):
+                    old_values['name'] = employee.get('name', '')
+                    new_values['name'] = new_name
                 update_expr.append('#nm = :nm')
                 expr_names['#nm']  = 'name'
-                expr_values[':nm'] = body['name'].strip()
+                expr_values[':nm'] = new_name
 
         if 'role' in body:
             if not body['role'].strip():
                 errors['role'] = ['role cannot be empty']
             else:
+                new_role = body['role'].strip()
+                if new_role != employee.get('role', ''):
+                    old_values['role'] = employee.get('role', '')
+                    new_values['role'] = new_role
                 update_expr.append('role = :role')
-                expr_values[':role'] = body['role'].strip()
+                expr_values[':role'] = new_role
 
         if 'monthlySalary' in body:
             try:
@@ -2012,6 +2049,10 @@ def lambda_handler(event, context):
                 if salary <= 0:
                     errors['monthlySalary'] = ['monthlySalary must be greater than 0']
                 else:
+                    old_sal = float(employee.get('monthly_salary', 0))
+                    if salary != old_sal:
+                        old_values['monthlySalary'] = old_sal
+                        new_values['monthlySalary'] = salary
                     update_expr.append('monthly_salary = :sal')
                     expr_values[':sal'] = salary
             except (ValueError, TypeError):
@@ -2024,6 +2065,24 @@ def lambda_handler(event, context):
             return respond(400, {'message': 'No fields to update', 'code': 'NO_FIELDS'})
 
         now = datetime.now(timezone.utc).isoformat()
+
+        # ── Write audit record BEFORE updating the main record ──────────────
+        # Only write if something actually changed
+        if old_values:
+            payroll_table.put_item(Item={
+                'PK':          f'WORKSHOP#{workshop_id}',
+                'SK':          f'EMPAUDIT#{emp_id}#{now}',
+                'GSI1_PK':     f'WORKSHOP#{workshop_id}',
+                'GSI1_SK':     f'EMPAUDIT#{emp_id}',
+                'entity_type': 'EMPLOYEE_AUDIT',
+                'employee_id': emp_id,
+                'changed_by':  user_sub,
+                'changed_at':  now,
+                'old_values':  old_values,
+                'new_values':  new_values,
+            })
+        # ─────────────────────────────────────────────────────────────────────
+
         update_expr.append('updated_at = :ua')
         expr_values[':ua'] = now
 
@@ -2036,7 +2095,7 @@ def lambda_handler(event, context):
         if expr_names:
             update_kwargs['ExpressionAttributeNames'] = expr_names
 
-        result = payroll_table.update_item(**update_kwargs)
+        result  = payroll_table.update_item(**update_kwargs)
         updated = result.get('Attributes', {})
 
         return respond(200, {
@@ -2046,6 +2105,7 @@ def lambda_handler(event, context):
             'monthlySalary': float(updated.get('monthly_salary', 0)),
             'suspended':     updated.get('suspended', False),
             'updatedAt':     now,
+            'auditWritten':  bool(old_values),  # true if anything actually changed
         })
 
     except PermissionError as e:
@@ -2491,6 +2551,103 @@ def _query_gsi1(workshop_id, sk_prefix):
                                Key('GSI1_SK').begins_with(sk_prefix)
     )
     return resp.get('Items', [])
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
+
+---
+
+---
+
+## fn-Payroll-EmployeeHistory
+**GET /payroll/employees/{employeeId}/history**
+
+> Returns the full audit trail for an employee — every field change ever made.
+> Each record shows: what changed, old value, new value, who changed it, when.
+> Sorted newest-first.
+> Salary rule: always use CURRENT salary for payroll calculation (Option A).
+
+```python
+import boto3
+import os
+import json
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, _ = get_claims_and_validate(event)
+
+        emp_id = event['pathParameters']['employeeId']
+
+        # Verify employee exists first
+        emp_resp = payroll_table.get_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'}
+        )
+        if 'Item' not in emp_resp:
+            return respond(404, {'message': 'Employee not found', 'code': 'EMPLOYEE_NOT_FOUND'})
+
+        current = emp_resp['Item']
+
+        # Fetch all audit records from GSI1
+        # GSI1_SK = EMPAUDIT#<empId>  — all audits for this employee
+        audit_resp = payroll_table.query(
+            IndexName='GSI1',
+            KeyConditionExpression=Key('GSI1_PK').eq(f'WORKSHOP#{workshop_id}') &
+                                   Key('GSI1_SK').begins_with(f'EMPAUDIT#{emp_id}'),
+            ScanIndexForward=False  # newest first
+        )
+        audit_records = audit_resp.get('Items', [])
+
+        history = [
+            {
+                'changedAt':  r.get('changed_at', ''),
+                'changedBy':  r.get('changed_by', ''),
+                'oldValues':  r.get('old_values', {}),
+                'newValues':  r.get('new_values', {}),
+            }
+            for r in audit_records
+        ]
+
+        return respond(200, {
+            'employeeId':     emp_id,
+            'name':           current.get('name', ''),
+            'role':           current.get('role', ''),
+            'monthlySalary':  float(current.get('monthly_salary', 0)),
+            'suspended':      current.get('suspended', False),
+            'createdAt':      current.get('created_at', ''),
+            'updatedAt':      current.get('updated_at', ''),
+            'totalChanges':   len(history),
+            'history':        history,
+        })
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to fetch employee history'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
 
 
 def respond(status_code, body):

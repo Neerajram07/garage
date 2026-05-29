@@ -5,6 +5,14 @@
 > **Function Name:** `fn-AdminCreateUser`
 > **Table:** `MotoCultData`
 
+> [!IMPORTANT]
+> **Promotion Feature — Coming Soon (Phase 2)**
+> This module will be updated to support a `payrollEmployeeId` optional field.
+> When provided, instead of creating a new payroll record, the Lambda will **link** the new
+> Cognito app user to an existing `EMPLOYEE#` record in `PayrollData` — preserving all
+> payroll history when a payroll-only employee is promoted to an app user.
+> See [Master Blueprint](file:///d:/Standalone%20Project/Garage/docs/00_Master_Blueprint.md) — Employee Lifecycle section for the full design.
+
 ---
 
 # PART 1: The Big Question — Why Cognito?
@@ -98,14 +106,19 @@ Login URL: https://your-app.com/login
 
 ---
 
-## Two Things Happen When Admin Creates an Employee
+## Two Things Happen When Admin Creates an Employee (Current Phase)
 
 | # | Where | What |
 |---|---|---|
 | 1 | **Cognito** | User account created with temp password — this is the LOGIN credential |
-| 2 | **MotoCultData** | `USER#<cognitoSub>` record written — this stores name, role, workshop |
+| 2 | **MotoCultData** | `USER#<cognitoSub>` record written — stores name, role, workshop, `payroll_employee_id` |
 
 Both must happen. If only Cognito is created but DynamoDB fails, the employee can log in but the app won't know their role or workshop.
+
+> [!NOTE]
+> **Phase 2 Addition:** A 3rd step will be added — when `payrollEmployeeId` is passed in the request,
+> the Lambda will also update `EMPLOYEE#<id>` in `PayrollData` to set `cognito_sub = <new sub>`,
+> linking the app account to the existing payroll history.
 
 ---
 
