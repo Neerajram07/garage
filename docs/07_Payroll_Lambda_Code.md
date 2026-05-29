@@ -457,7 +457,16 @@ def get_claims_and_validate(event):
 ---
 
 ## fn-Payroll-Employees
-**GET /payroll/employees?month=2026-05**
+**GET /payroll/employees**
+
+> Single function handles all 4 scenarios via query params:
+> - No params → all employees (basic info)
+> - `?status=active` → filter active/suspended
+> - `?month=2026-05` → all employees + salary breakdown for that month
+> - `?status=active&month=2026-05` → both filters combined
+>
+> Employees fetched from `PayrollData` (EMPLOYEE# entities).
+> `cognitoSub` and `isAppUser` flag tells frontend if employee has app login access.
 
 ```python
 import boto3
@@ -469,75 +478,107 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
-main_table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
 payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
 
 HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
 
 def lambda_handler(event, context):
     try:
-        workshop_id, user_sub = get_claims_and_validate(event)
+        workshop_id, _ = get_claims_and_validate(event)
 
-        params = event.get('queryStringParameters') or {}
-        month  = params.get('month', datetime.now(timezone.utc).strftime('%Y-%m'))
+        params        = event.get('queryStringParameters') or {}
+        status_filter = params.get('status', '').lower()  # 'active' | 'suspended' | ''
+        month         = params.get('month', '')            # 'YYYY-MM' | ''
 
-        try:
-            datetime.strptime(month, '%Y-%m')
-        except ValueError:
-            return respond(400, {'message': 'Invalid month format. Use YYYY-MM', 'code': 'INVALID_MONTH'})
+        # ── Validate month if provided ─────────────────────────────────────────
+        if month:
+            try:
+                datetime.strptime(month, '%Y-%m')
+            except ValueError:
+                return respond(400, {'message': 'Invalid month format. Use YYYY-MM', 'code': 'INVALID_MONTH'})
 
-        year, mon  = map(int, month.split('-'))
-        total_days = calendar.monthrange(year, mon)[1]
-
-        # Employees from MotoCultData
-        emp_resp  = main_table.query(
+        # ── Fetch all employees from PayrollData ───────────────────────────────
+        emp_resp  = payroll_table.query(
             KeyConditionExpression=Key('PK').eq(f'WORKSHOP#{workshop_id}') &
-                                   Key('SK').begins_with('USER#')
+                                   Key('SK').begins_with('EMPLOYEE#')
         )
-        employees = [u for u in emp_resp.get('Items', []) if u.get('status') == 'Active']
+        employees = emp_resp.get('Items', [])
 
-        # Payroll data from PayrollData
-        all_att = _query_gsi1(workshop_id, f'ATTENDANCE#{month}')
-        all_adv = _query_gsi1(workshop_id, f'ADVANCE#{month}')
-        all_ext = _query_gsi1(workshop_id, f'EXTRAPAY#{month}')
+        # ── Apply status filter ───────────────────────────────────────────────
+        if status_filter == 'active':
+            employees = [e for e in employees if not e.get('suspended', False)]
+        elif status_filter == 'suspended':
+            employees = [e for e in employees if e.get('suspended', False)]
 
-        today_str = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-        result    = []
+        # ── If month provided, pre-fetch all payroll data for the month ───────
+        if month:
+            year, mon  = map(int, month.split('-'))
+            total_days = calendar.monthrange(year, mon)[1]
+            today_str  = datetime.now(timezone.utc).strftime('%Y-%m-%d')
 
+            all_att = _query_gsi1(workshop_id, f'ATTENDANCE#{month}')
+            all_adv = _query_gsi1(workshop_id, f'ADVANCE#{month}')
+            all_ext = _query_gsi1(workshop_id, f'EXTRAPAY#{month}')
+
+        result = []
         for emp in employees:
-            emp_id = emp['cognito_sub']
+            emp_id = emp['employee_id']
             salary = float(emp.get('monthly_salary', 0))
 
-            att_map      = {i['attendance_date']: i['status']
-                            for i in all_att if i.get('employee_id') == emp_id}
-            advance_paid = sum(float(i['amount']) for i in all_adv if i.get('employee_id') == emp_id)
-            extra_pay    = sum(float(i['amount']) for i in all_ext if i.get('employee_id') == emp_id)
+            base = {
+                'employeeId':    emp_id,
+                'name':          emp.get('name', ''),
+                'role':          emp.get('role', ''),
+                'monthlySalary': salary,
+                'suspended':     emp.get('suspended', False),
+                'status':        'Suspended' if emp.get('suspended') else 'Active',
+                'cognitoSub':    emp.get('cognito_sub'),        # null if payroll-only
+                'isAppUser':     bool(emp.get('cognito_sub')),  # true if promoted
+                'createdAt':     emp.get('created_at', ''),
+                'updatedAt':     emp.get('updated_at', ''),
+            }
 
-            present_days = sum(1 for s in att_map.values() if s == 'PRESENT')
-            half_days    = sum(1 for s in att_map.values() if s == 'HALF_DAY')
-            leave_days   = sum(1 for s in att_map.values() if s == 'LEAVE')
-            payable_days = present_days + (half_days * 0.5)
+            # ── Attach salary breakdown only if month was requested ──────────
+            if month:
+                att_map      = {i['attendance_date']: i['status']
+                                for i in all_att if i.get('employee_id') == emp_id}
+                present_days = sum(1 for s in att_map.values() if s == 'Present')
+                half_days    = sum(1 for s in att_map.values() if s == 'Half Day')
+                leave_days   = sum(1 for s in att_map.values() if s == 'Leave')
+                payable_days = present_days + (half_days * 0.5)
 
-            gross_pay = round((salary / total_days) * payable_days, 2) if total_days > 0 else 0
-            net_pay   = round(max(gross_pay - advance_paid + extra_pay, 0), 2)
+                advance_paid = sum(float(i['amount']) for i in all_adv
+                                   if i.get('employee_id') == emp_id)
+                extra_pay    = sum(float(i['amount']) for i in all_ext
+                                   if i.get('employee_id') == emp_id)
 
-            result.append({
-                'employeeId':       emp_id,
-                'name':             emp.get('name', ''),
-                'role':             emp.get('role', ''),
-                'monthlySalary':    salary,
-                'presentDays':      present_days,
-                'halfDays':         half_days,
-                'leaveDays':        leave_days,
-                'payableDays':      payable_days,
-                'attendanceStatus': att_map.get(today_str, 'LEAVE'),
-                'attendanceByDate': att_map,
-                'advancePaid':      advance_paid,
-                'extraPay':         extra_pay,
-                'netPay':           net_pay,
-            })
+                gross_pay = round((salary / total_days) * payable_days, 2) if total_days > 0 else 0
+                net_pay   = round(max(gross_pay - advance_paid + extra_pay, 0), 2)
 
-        return respond(200, {'employees': result, 'month': month, 'count': len(result)})
+                base.update({
+                    'month':            month,
+                    'totalWorkingDays': total_days,
+                    'presentDays':      present_days,
+                    'halfDays':         half_days,
+                    'leaveDays':        leave_days,
+                    'payableDays':      payable_days,
+                    'todayAttendance':  att_map.get(today_str, 'Not Marked'),
+                    'attendanceByDate': att_map,
+                    'advancePaid':      round(advance_paid, 2),
+                    'extraPay':         round(extra_pay, 2),
+                    'grossPay':         gross_pay,
+                    'netPay':           net_pay,
+                })
+
+            result.append(base)
+
+        response = {'employees': result, 'count': len(result)}
+        if month:
+            response['month'] = month
+        if status_filter:
+            response['statusFilter'] = status_filter
+
+        return respond(200, response)
 
     except PermissionError as e:
         return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
@@ -573,10 +614,6 @@ def get_claims_and_validate(event):
         raise PermissionError('Access denied: workshop-admin only')
     return workshop_id, user_sub
 ```
-
----
-
----
 
 ## fn-Payroll-GetAttendance
 **GET /payroll/attendance?date=2026-05-25**
@@ -1777,88 +1814,8 @@ For write endpoints replace `body` with a JSON string:
 
 # PART 9: New Lambda Functions (From API Spec v2)
 
----
-
-## fn-Payroll-ListEmployees
-**GET /payroll/employees?status=active**
-
-> Returns all payroll employees for the workshop.
-> Optional filter: `status=active` or `status=suspended`.
-> Employees stored in `PayrollData` as `EMPLOYEE#<empId>` entities.
-
-```python
-import boto3
-import os
-import json
-from boto3.dynamodb.conditions import Key
-from botocore.exceptions import ClientError
-
-dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
-payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
-
-HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
-
-def lambda_handler(event, context):
-    try:
-        workshop_id, _ = get_claims_and_validate(event)
-
-        params        = event.get('queryStringParameters') or {}
-        status_filter = params.get('status', '').lower()  # 'active' | 'suspended' | ''
-
-        resp  = payroll_table.query(
-            KeyConditionExpression=Key('PK').eq(f'WORKSHOP#{workshop_id}') &
-                                   Key('SK').begins_with('EMPLOYEE#')
-        )
-        items = resp.get('Items', [])
-
-        if status_filter == 'active':
-            items = [e for e in items if not e.get('suspended', False)]
-        elif status_filter == 'suspended':
-            items = [e for e in items if e.get('suspended', False)]
-
-        employees = [
-            {
-                'employeeId':    e['employee_id'],
-                'name':          e.get('name', ''),
-                'role':          e.get('role', ''),
-                'monthlySalary': float(e.get('monthly_salary', 0)),
-                'suspended':     e.get('suspended', False),
-                'status':        'Suspended' if e.get('suspended') else 'Active',
-                'createdAt':     e.get('created_at', ''),
-                'updatedAt':     e.get('updated_at', ''),
-            }
-            for e in items
-        ]
-
-        return respond(200, {'employees': employees, 'count': len(employees)})
-
-    except PermissionError as e:
-        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
-    except ClientError as e:
-        print(f'DynamoDB error: {e}')
-        return respond(500, {'message': 'Failed to list employees'})
-    except Exception as e:
-        print(f'Unexpected error: {e}')
-        return respond(500, {'message': 'Internal server error'})
-
-
-def respond(status_code, body):
-    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
-
-
-def get_claims_and_validate(event):
-    claims      = event['requestContext']['authorizer']['claims']
-    workshop_id = claims.get('custom:workshop_id', '')
-    user_sub    = claims.get('sub', '')
-    user_role   = claims.get('custom:role', '')
-    if not workshop_id:
-        raise PermissionError('workshop_id missing from token')
-    if user_role.lower() != 'admin':
-        raise PermissionError('Access denied: workshop-admin only')
-    return workshop_id, user_sub
-```
-
----
+> **Note:** `fn-Payroll-ListEmployees` has been merged into `fn-Payroll-Employees` (Part 4).
+> Use `GET /payroll/employees?status=active` — handled by the same function.
 
 ---
 
