@@ -123,19 +123,37 @@ Step 4 → Admin pays each employee their Net Pay amount
 
 ## What Each API Does (Plain English)
 
-| API | Who calls it | What happens |
+### Employees
+| API | Method | What happens |
 |---|---|---|
-| `GET /payroll/overview` | Admin opens Payroll page | Shows summary cards (total salary, advances, extras) + all employee rows |
-| `GET /payroll/employees` | Admin views employee list | Full salary breakdown per employee |
-| `GET /payroll/attendance?date=` | Admin opens attendance tab | Shows who is marked for a specific date |
-| `PUT /payroll/attendance` | Admin marks attendance | Saves PRESENT/HALF_DAY/LEAVE for an employee on a date |
-| `GET /payroll/advances` | Admin views advance ledger | Lists all advance payments for the month |
-| `POST /payroll/advances` | Admin records an advance | Saves a new advance payment |
-| `GET /payroll/extra-payments` | Admin views extra pay ledger | Lists all overtime/special payments for the month |
-| `POST /payroll/extra-payments` | Admin records extra pay | Saves a new overtime/special payment |
-| `POST /payroll/cycles/{id}/calculate` | Admin clicks Calculate | Computes net pay for everyone, moves cycle to CALCULATED |
-| `POST /payroll/cycles/{id}/finalize` | Admin clicks Finalize | Locks the cycle, no more edits |
-| `GET /payroll/cycles/{id}/payslips` | Admin views/prints payslips | Returns full payslip for each employee |
+| `GET /payroll/employees` | GET | List all employees; filter by `status=active\|suspended` |
+| `POST /payroll/employees` | POST | Create a new payroll employee (name, role, monthlySalary) |
+| `PUT /payroll/employees/{employeeId}` | PUT | Update employee name, role, or salary |
+| `PATCH /payroll/employees/{employeeId}/suspension` | PATCH | Toggle suspend/reinstate employee |
+| `DELETE /payroll/employees/{employeeId}` | DELETE | Hard delete employee record |
+
+### Attendance
+| API | Method | What happens |
+|---|---|---|
+| `GET /payroll/attendance?date=` | GET | Get all employee attendance for a specific date |
+| `POST /payroll/attendance` | POST | **Bulk** mark attendance for multiple employees on a date |
+
+### Advances & Extra Payments
+| API | Method | What happens |
+|---|---|---|
+| `GET /payroll/advances` | GET | List advances; filter by `employeeId`, `startDate`, `endDate` |
+| `POST /payroll/advances` | POST | Record a new advance payment |
+| `GET /payroll/extra-payments` | GET | List extra payments; filter by `employeeId` |
+| `POST /payroll/extra-payments` | POST | Record overtime / special work payment |
+
+### Payroll Summary & Cycle
+| API | Method | What happens |
+|---|---|---|
+| `GET /payroll/summary?month=` | GET | Monthly payroll aggregates + per-employee net payable |
+| `GET /payroll/overview?month=` | GET | Dashboard summary cards + live employee rows |
+| `POST /payroll/cycles/{id}/calculate` | POST | Compute net pay for everyone → cycle moves to CALCULATED |
+| `POST /payroll/cycles/{id}/finalize` | POST | Lock cycle → no more edits allowed |
+| `GET /payroll/cycles/{id}/payslips` | GET | Full payslip per employee for printing |
 
 ---
 
@@ -1586,26 +1604,34 @@ Add under existing `GarageAPI`. Apply `CognitoAuthorizer` on every method. Enabl
 GarageAPI/
 └── /payroll
     ├── /overview
-    │   └── GET  → fn-Payroll-Overview              [CognitoAuthorizer]
+    │   └── GET    → fn-Payroll-Overview              [CognitoAuthorizer]
+    ├── /summary
+    │   └── GET    → fn-Payroll-Summary               [CognitoAuthorizer]
     ├── /employees
-    │   └── GET  → fn-Payroll-Employees             [CognitoAuthorizer]
+    │   ├── GET    → fn-Payroll-ListEmployees          [CognitoAuthorizer]
+    │   ├── POST   → fn-Payroll-CreateEmployee         [CognitoAuthorizer]
+    │   └── /{employeeId}
+    │       ├── PUT    → fn-Payroll-UpdateEmployee     [CognitoAuthorizer]
+    │       ├── DELETE → fn-Payroll-DeleteEmployee     [CognitoAuthorizer]
+    │       └── /suspension
+    │           └── PATCH → fn-Payroll-ToggleSuspension [CognitoAuthorizer]
     ├── /attendance
-    │   ├── GET  → fn-Payroll-GetAttendance         [CognitoAuthorizer]
-    │   └── PUT  → fn-Payroll-MarkAttendance        [CognitoAuthorizer]
+    │   ├── GET    → fn-Payroll-GetAttendance          [CognitoAuthorizer]
+    │   └── POST   → fn-Payroll-BulkMarkAttendance     [CognitoAuthorizer]
     ├── /advances
-    │   ├── GET  → fn-Payroll-GetAdvances           [CognitoAuthorizer]
-    │   └── POST → fn-Payroll-RecordAdvance         [CognitoAuthorizer]
+    │   ├── GET    → fn-Payroll-GetAdvances            [CognitoAuthorizer]
+    │   └── POST   → fn-Payroll-RecordAdvance          [CognitoAuthorizer]
     ├── /extra-payments
-    │   ├── GET  → fn-Payroll-GetExtraPayments      [CognitoAuthorizer]
-    │   └── POST → fn-Payroll-RecordExtraPayment    [CognitoAuthorizer]
+    │   ├── GET    → fn-Payroll-GetExtraPayments       [CognitoAuthorizer]
+    │   └── POST   → fn-Payroll-RecordExtraPayment     [CognitoAuthorizer]
     └── /cycles
         └── /{cycleId}
             ├── /calculate
-            │   └── POST → fn-Payroll-Calculate     [CognitoAuthorizer]
+            │   └── POST → fn-Payroll-Calculate        [CognitoAuthorizer]
             ├── /finalize
-            │   └── POST → fn-Payroll-Finalize      [CognitoAuthorizer]
+            │   └── POST → fn-Payroll-Finalize         [CognitoAuthorizer]
             └── /payslips
-                └── GET  → fn-Payroll-Payslips      [CognitoAuthorizer]
+                └── GET  → fn-Payroll-Payslips         [CognitoAuthorizer]
 ```
 
 After adding all routes, re-deploy to the existing `dev` stage.
@@ -1620,20 +1646,36 @@ After adding all routes, re-deploy to the existing `dev` stage.
 - [ ] Add GSI2 (`GSI2_PK` + `GSI2_SK`, Projection=All) — Status: **Active**
 
 ### Lambda Functions (Runtime: Python 3.12 | Role: gms-lambda-execution-role)
-- [ ] `fn-Payroll-Overview`           — code deployed, 3 env vars set
-- [ ] `fn-Payroll-Employees`          — code deployed, 3 env vars set
-- [ ] `fn-Payroll-GetAttendance`      — code deployed, 3 env vars set
-- [ ] `fn-Payroll-MarkAttendance`     — code deployed, 3 env vars set
-- [ ] `fn-Payroll-GetAdvances`        — code deployed, 3 env vars set
-- [ ] `fn-Payroll-RecordAdvance`      — code deployed, 3 env vars set
-- [ ] `fn-Payroll-GetExtraPayments`   — code deployed, 3 env vars set
-- [ ] `fn-Payroll-RecordExtraPayment` — code deployed, 3 env vars set
-- [ ] `fn-Payroll-Calculate`          — code deployed, 3 env vars set
-- [ ] `fn-Payroll-Finalize`           — code deployed, 3 env vars set
-- [ ] `fn-Payroll-Payslips`           — code deployed, 3 env vars set
+
+#### Employees
+- [ ] `fn-Payroll-ListEmployees`       — code deployed, 3 env vars set
+- [ ] `fn-Payroll-CreateEmployee`      — code deployed, 3 env vars set
+- [ ] `fn-Payroll-UpdateEmployee`      — code deployed, 3 env vars set
+- [ ] `fn-Payroll-ToggleSuspension`    — code deployed, 3 env vars set
+- [ ] `fn-Payroll-DeleteEmployee`      — code deployed, 3 env vars set
+
+#### Attendance
+- [ ] `fn-Payroll-GetAttendance`       — code deployed, 3 env vars set
+- [ ] `fn-Payroll-BulkMarkAttendance`  — code deployed, 3 env vars set
+
+#### Advances & Extra Pay
+- [ ] `fn-Payroll-GetAdvances`         — code deployed, 3 env vars set
+- [ ] `fn-Payroll-RecordAdvance`       — code deployed, 3 env vars set
+- [ ] `fn-Payroll-GetExtraPayments`    — code deployed, 3 env vars set
+- [ ] `fn-Payroll-RecordExtraPayment`  — code deployed, 3 env vars set
+
+#### Summary & Cycle
+- [ ] `fn-Payroll-Overview`            — code deployed, 3 env vars set
+- [ ] `fn-Payroll-Summary`             — code deployed, 3 env vars set
+- [ ] `fn-Payroll-Calculate`           — code deployed, 3 env vars set
+- [ ] `fn-Payroll-Finalize`            — code deployed, 3 env vars set
+- [ ] `fn-Payroll-Payslips`            — code deployed, 3 env vars set
 
 ### API Gateway
 - [ ] `/payroll` resource tree added to `GarageAPI`
+- [ ] `/payroll/employees/{employeeId}` path param resource created
+- [ ] `/payroll/employees/{employeeId}/suspension` resource created
+- [ ] `/payroll/summary` resource created
 - [ ] `CognitoAuthorizer` applied on every method
 - [ ] CORS enabled on every resource
 - [ ] Re-deployed to `dev` stage
@@ -1688,10 +1730,781 @@ For write endpoints replace `body` with a JSON string:
 |---|---|
 | Technician / ServiceAdvisor calls any payroll API | `403 FORBIDDEN` |
 | Missing `custom:workshop_id` in token | `403 FORBIDDEN` |
+| Create employee with `monthlySalary = 0` | `400 VALIDATION_ERROR` |
+| Create employee with missing `name` | `400 VALIDATION_ERROR` |
+| Update a suspended employee | `422 EMPLOYEE_SUSPENDED` |
+| Mark attendance for a suspended employee | `422 EMPLOYEE_SUSPENDED` |
+| Record advance for a suspended employee | `422 EMPLOYEE_SUSPENDED` |
+| Record extra payment for a suspended employee | `422 EMPLOYEE_SUSPENDED` |
 | Record advance with `amount = 0` | `400 VALIDATION_ERROR` |
-| Record advance with unknown employeeId | `403 EMPLOYEE_NOT_FOUND` |
+| Record advance with unknown `employeeId` | `404 EMPLOYEE_NOT_FOUND` |
+| Record advance with invalid `paymentMode` | `400 VALIDATION_ERROR` |
+| Record extra pay with invalid `paymentType` | `400 VALIDATION_ERROR` |
+| Bulk attendance with empty array | `400 VALIDATION_ERROR` |
+| Bulk attendance with invalid date format | `400 INVALID_DATE` |
 | Mark attendance after finalize | `409 CYCLE_FINALIZED` |
 | Record advance after finalize | `409 CYCLE_FINALIZED` |
 | Finalize without calculating first | `400 NOT_CALCULATED` |
 | Finalize an already-finalized cycle | `409 CYCLE_FINALIZED` |
 | cycleId from a different workshop | `403 FORBIDDEN` |
+| DELETE employee that has payroll history | `409 EMPLOYEE_HAS_RECORDS` |
+
+---
+
+# PART 9: New Lambda Functions (From API Spec v2)
+
+---
+
+## fn-Payroll-ListEmployees
+**GET /payroll/employees?status=active**
+
+> Returns all payroll employees for the workshop.
+> Optional filter: `status=active` or `status=suspended`.
+> Employees stored in `PayrollData` as `EMPLOYEE#<empId>` entities.
+
+```python
+import boto3
+import os
+import json
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, _ = get_claims_and_validate(event)
+
+        params        = event.get('queryStringParameters') or {}
+        status_filter = params.get('status', '').lower()  # 'active' | 'suspended' | ''
+
+        resp  = payroll_table.query(
+            KeyConditionExpression=Key('PK').eq(f'WORKSHOP#{workshop_id}') &
+                                   Key('SK').begins_with('EMPLOYEE#')
+        )
+        items = resp.get('Items', [])
+
+        if status_filter == 'active':
+            items = [e for e in items if not e.get('suspended', False)]
+        elif status_filter == 'suspended':
+            items = [e for e in items if e.get('suspended', False)]
+
+        employees = [
+            {
+                'employeeId':    e['employee_id'],
+                'name':          e.get('name', ''),
+                'role':          e.get('role', ''),
+                'monthlySalary': float(e.get('monthly_salary', 0)),
+                'suspended':     e.get('suspended', False),
+                'status':        'Suspended' if e.get('suspended') else 'Active',
+                'createdAt':     e.get('created_at', ''),
+                'updatedAt':     e.get('updated_at', ''),
+            }
+            for e in items
+        ]
+
+        return respond(200, {'employees': employees, 'count': len(employees)})
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to list employees'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
+
+---
+
+---
+
+## fn-Payroll-CreateEmployee
+**POST /payroll/employees**
+
+> Creates a payroll employee stored in `PayrollData`.
+> Does NOT create a Cognito account (payroll-only record).
+> employeeId format: `EMP-<shortUUID>`
+
+```python
+import boto3
+import os
+import json
+import uuid
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, user_sub = get_claims_and_validate(event)
+
+        body   = json.loads(event.get('body', '{}'))
+        errors = {}
+
+        if not body.get('name', '').strip():
+            errors['name'] = ['name is required']
+        if not body.get('role', '').strip():
+            errors['role'] = ['role is required']
+
+        salary = body.get('monthlySalary')
+        if salary is None:
+            errors['monthlySalary'] = ['monthlySalary is required']
+        else:
+            try:
+                salary = float(salary)
+                if salary <= 0:
+                    errors['monthlySalary'] = ['monthlySalary must be greater than 0']
+            except (ValueError, TypeError):
+                errors['monthlySalary'] = ['monthlySalary must be a valid number']
+
+        if errors:
+            return respond(400, {'message': 'Validation failed', 'code': 'VALIDATION_ERROR', 'details': errors})
+
+        emp_id = 'EMP-' + str(uuid.uuid4())[:8].upper()
+        now    = datetime.now(timezone.utc).isoformat()
+
+        item = {
+            'PK':             f'WORKSHOP#{workshop_id}',
+            'SK':             f'EMPLOYEE#{emp_id}',
+            'GSI1_PK':        f'WORKSHOP#{workshop_id}',
+            'GSI1_SK':        f'EMPLOYEE#{emp_id}',
+            'entity_type':    'PAYROLL_EMPLOYEE',
+            'employee_id':    emp_id,
+            'workshop_id':    workshop_id,
+            'name':           body['name'].strip(),
+            'role':           body['role'].strip(),
+            'monthly_salary': salary,
+            'suspended':      False,
+            'created_by':     user_sub,
+            'created_at':     now,
+            'updated_at':     now,
+        }
+        payroll_table.put_item(Item=item)
+
+        return respond(201, {
+            'employeeId':    emp_id,
+            'name':          item['name'],
+            'role':          item['role'],
+            'monthlySalary': salary,
+            'suspended':     False,
+            'status':        'Active',
+            'createdAt':     now,
+            'updatedAt':     now,
+        })
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to create employee'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
+
+---
+
+---
+
+## fn-Payroll-UpdateEmployee
+**PUT /payroll/employees/{employeeId}**
+
+> Update name, role, or monthlySalary of an existing employee.
+> Blocked if employee is suspended.
+
+```python
+import boto3
+import os
+import json
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, user_sub = get_claims_and_validate(event)
+
+        emp_id = event['pathParameters']['employeeId']
+
+        # Fetch existing employee
+        resp = payroll_table.get_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'}
+        )
+        if 'Item' not in resp:
+            return respond(404, {'message': 'Employee not found', 'code': 'EMPLOYEE_NOT_FOUND'})
+
+        employee = resp['Item']
+        if employee.get('suspended', False):
+            return respond(422, {
+                'message': 'Employee is currently suspended.',
+                'code': 'EMPLOYEE_SUSPENDED'
+            })
+
+        body   = json.loads(event.get('body', '{}'))
+        errors = {}
+
+        update_expr   = []
+        expr_values   = {}
+        expr_names    = {}
+
+        if 'name' in body:
+            if not body['name'].strip():
+                errors['name'] = ['name cannot be empty']
+            else:
+                update_expr.append('#nm = :nm')
+                expr_names['#nm']  = 'name'
+                expr_values[':nm'] = body['name'].strip()
+
+        if 'role' in body:
+            if not body['role'].strip():
+                errors['role'] = ['role cannot be empty']
+            else:
+                update_expr.append('role = :role')
+                expr_values[':role'] = body['role'].strip()
+
+        if 'monthlySalary' in body:
+            try:
+                salary = float(body['monthlySalary'])
+                if salary <= 0:
+                    errors['monthlySalary'] = ['monthlySalary must be greater than 0']
+                else:
+                    update_expr.append('monthly_salary = :sal')
+                    expr_values[':sal'] = salary
+            except (ValueError, TypeError):
+                errors['monthlySalary'] = ['monthlySalary must be a valid number']
+
+        if errors:
+            return respond(400, {'message': 'Validation failed', 'code': 'VALIDATION_ERROR', 'details': errors})
+
+        if not update_expr:
+            return respond(400, {'message': 'No fields to update', 'code': 'NO_FIELDS'})
+
+        now = datetime.now(timezone.utc).isoformat()
+        update_expr.append('updated_at = :ua')
+        expr_values[':ua'] = now
+
+        update_kwargs = {
+            'Key': {'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'},
+            'UpdateExpression': 'SET ' + ', '.join(update_expr),
+            'ExpressionAttributeValues': expr_values,
+            'ReturnValues': 'ALL_NEW',
+        }
+        if expr_names:
+            update_kwargs['ExpressionAttributeNames'] = expr_names
+
+        result = payroll_table.update_item(**update_kwargs)
+        updated = result.get('Attributes', {})
+
+        return respond(200, {
+            'employeeId':    emp_id,
+            'name':          updated.get('name', ''),
+            'role':          updated.get('role', ''),
+            'monthlySalary': float(updated.get('monthly_salary', 0)),
+            'suspended':     updated.get('suspended', False),
+            'updatedAt':     now,
+        })
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to update employee'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
+
+---
+
+---
+
+## fn-Payroll-ToggleSuspension
+**PATCH /payroll/employees/{employeeId}/suspension**
+
+> Toggle suspension on/off.
+> Suspended employees cannot have attendance, advances, or extra payments recorded.
+
+```python
+import boto3
+import os
+import json
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, user_sub = get_claims_and_validate(event)
+
+        emp_id = event['pathParameters']['employeeId']
+
+        body      = json.loads(event.get('body', '{}'))
+        suspended = body.get('suspended')
+
+        if suspended is None or not isinstance(suspended, bool):
+            return respond(400, {
+                'message': 'suspended (boolean) is required',
+                'code': 'VALIDATION_ERROR'
+            })
+
+        # Verify employee exists in this workshop
+        emp_resp = payroll_table.get_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'}
+        )
+        if 'Item' not in emp_resp:
+            return respond(404, {'message': 'Employee not found', 'code': 'EMPLOYEE_NOT_FOUND'})
+
+        now = datetime.now(timezone.utc).isoformat()
+        payroll_table.update_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'},
+            UpdateExpression='SET suspended = :s, updated_at = :ua',
+            ExpressionAttributeValues={':s': suspended, ':ua': now}
+        )
+
+        status_label = 'Suspended' if suspended else 'Active'
+        status_class = 'bg-rose-500' if suspended else 'bg-emerald-500'
+
+        return respond(200, {
+            'employeeId':  emp_id,
+            'suspended':   suspended,
+            'status':      status_label,
+            'statusClass': status_class,
+            'updatedAt':   now,
+        })
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to update suspension status'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
+
+---
+
+---
+
+## fn-Payroll-DeleteEmployee
+**DELETE /payroll/employees/{employeeId}**
+
+> Hard delete the employee record.
+> Blocked with 409 if the employee has any payroll history (attendance / advances / extra payments).
+
+```python
+import boto3
+import os
+import json
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, _ = get_claims_and_validate(event)
+
+        emp_id = event['pathParameters']['employeeId']
+
+        # Verify employee exists
+        emp_resp = payroll_table.get_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'}
+        )
+        if 'Item' not in emp_resp:
+            return respond(404, {'message': 'Employee not found', 'code': 'EMPLOYEE_NOT_FOUND'})
+
+        # Check for payroll history using GSI2 (EMPLOYEE#<empId> as GSI2_PK)
+        history = payroll_table.query(
+            IndexName='GSI2',
+            KeyConditionExpression=Key('GSI2_PK').eq(f'EMPLOYEE#{emp_id}'),
+            Limit=1
+        )
+        if history.get('Items'):
+            return respond(409, {
+                'message': 'Cannot delete employee with payroll history. Suspend them instead.',
+                'code': 'EMPLOYEE_HAS_RECORDS'
+            })
+
+        payroll_table.delete_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'}
+        )
+
+        return respond(204, {})
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to delete employee'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
+
+---
+
+---
+
+## fn-Payroll-BulkMarkAttendance
+**POST /payroll/attendance**
+
+> Bulk upsert — marks attendance for multiple employees on a single date.
+> Admin can use any past or present date (backdating allowed).
+> Blocked with 409 if the payroll cycle for that month is FINALIZED.
+> Blocked with 422 if any employee is suspended.
+
+```python
+import boto3
+import os
+import json
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS     = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+VALID_STATUS = {'Present', 'Half Day', 'Leave'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, user_sub = get_claims_and_validate(event)
+
+        body = json.loads(event.get('body', '{}'))
+
+        att_date   = body.get('date', '')
+        attendance = body.get('attendance', [])
+
+        if not att_date:
+            return respond(400, {'message': 'date is required (YYYY-MM-DD)', 'code': 'MISSING_DATE'})
+
+        try:
+            datetime.strptime(att_date, '%Y-%m-%d')
+        except ValueError:
+            return respond(400, {'message': 'Invalid date format. Use YYYY-MM-DD', 'code': 'INVALID_DATE'})
+
+        if not attendance or not isinstance(attendance, list):
+            return respond(400, {'message': 'attendance array is required and must not be empty', 'code': 'VALIDATION_ERROR'})
+
+        month = att_date[:7]
+
+        # Check cycle is not FINALIZED
+        cycle_resp = payroll_table.get_item(
+            Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'PAYROLLCYCLE#{month}'}
+        )
+        if 'Item' in cycle_resp and cycle_resp['Item'].get('status') == 'FINALIZED':
+            return respond(409, {
+                'message': 'Payroll is finalized for this month. Attendance cannot be changed.',
+                'code': 'CYCLE_FINALIZED'
+            })
+
+        now     = datetime.now(timezone.utc).isoformat()
+        saved   = []
+        skipped = []
+
+        for record in attendance:
+            emp_id = record.get('employeeId', '')
+            status = record.get('status', '')
+
+            if not emp_id or status not in VALID_STATUS:
+                skipped.append({'employeeId': emp_id, 'reason': f'Invalid status or missing employeeId'})
+                continue
+
+            # Check employee exists and is not suspended
+            emp_resp = payroll_table.get_item(
+                Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'}
+            )
+            if 'Item' not in emp_resp:
+                skipped.append({'employeeId': emp_id, 'reason': 'Employee not found'})
+                continue
+
+            if emp_resp['Item'].get('suspended', False):
+                skipped.append({'employeeId': emp_id, 'reason': 'Employee is currently suspended'})
+                continue
+
+            emp_name = emp_resp['Item'].get('name', '')
+
+            payroll_table.put_item(Item={
+                'PK':              f'WORKSHOP#{workshop_id}',
+                'SK':              f'ATTENDANCE#{att_date}#{emp_id}',
+                'GSI1_PK':         f'WORKSHOP#{workshop_id}',
+                'GSI1_SK':         f'ATTENDANCE#{month}',
+                'GSI2_PK':         f'EMPLOYEE#{emp_id}',
+                'GSI2_SK':         f'ATTENDANCE#{att_date}',
+                'entity_type':     'ATTENDANCE',
+                'employee_id':     emp_id,
+                'employee_name':   emp_name,
+                'attendance_date': att_date,
+                'month':           month,
+                'status':          status,
+                'marked_by':       user_sub,
+                'created_at':      now,
+                'updated_at':      now,
+            })
+            saved.append({'employeeId': emp_id, 'status': status})
+
+        return respond(200, {
+            'message':  f'{len(saved)} attendance record(s) saved',
+            'date':     att_date,
+            'saved':    saved,
+            'skipped':  skipped,
+        })
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to mark attendance'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
+
+---
+
+---
+
+## fn-Payroll-Summary
+**GET /payroll/summary?month=2026-05**
+
+> Returns payroll aggregates + per-employee net payable for the billing month.
+> Employees fetched from PayrollData (EMPLOYEE# entities).
+
+```python
+import boto3
+import os
+import json
+import calendar
+from datetime import datetime, timezone
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        workshop_id, _ = get_claims_and_validate(event)
+
+        params = event.get('queryStringParameters') or {}
+        month  = params.get('month', '')
+
+        if not month:
+            return respond(400, {'message': 'month is required (YYYY-MM)', 'code': 'MISSING_MONTH'})
+
+        try:
+            datetime.strptime(month, '%Y-%m')
+        except ValueError:
+            return respond(400, {'message': 'Invalid month format. Use YYYY-MM', 'code': 'INVALID_MONTH'})
+
+        year, mon  = map(int, month.split('-'))
+        total_days = calendar.monthrange(year, mon)[1]
+
+        # Fetch all payroll employees from PayrollData
+        emp_resp  = payroll_table.query(
+            KeyConditionExpression=Key('PK').eq(f'WORKSHOP#{workshop_id}') &
+                                   Key('SK').begins_with('EMPLOYEE#')
+        )
+        employees = [e for e in emp_resp.get('Items', []) if not e.get('suspended', False)]
+
+        # Fetch all payroll data for the month
+        all_att = _query_gsi1(workshop_id, f'ATTENDANCE#{month}')
+        all_adv = _query_gsi1(workshop_id, f'ADVANCE#{month}')
+        all_ext = _query_gsi1(workshop_id, f'EXTRAPAY#{month}')
+
+        total_advances    = 0
+        total_extra       = 0
+        total_net_payable = 0
+        summaries         = []
+
+        for emp in employees:
+            emp_id = emp['employee_id']
+            salary = float(emp.get('monthly_salary', 0))
+
+            att_map      = {i['attendance_date']: i['status']
+                            for i in all_att if i.get('employee_id') == emp_id}
+            present_days = sum(1 for s in att_map.values() if s == 'Present')
+            half_days    = sum(1 for s in att_map.values() if s == 'Half Day')
+            payable_days = present_days + (half_days * 0.5)
+
+            advance_paid = sum(float(i['amount']) for i in all_adv if i.get('employee_id') == emp_id)
+            extra_paid   = sum(float(i['amount']) for i in all_ext if i.get('employee_id') == emp_id)
+
+            net_payable = round(max(salary - advance_paid + extra_paid, 0), 2)
+
+            total_advances    += advance_paid
+            total_extra       += extra_paid
+            total_net_payable += net_payable
+
+            summaries.append({
+                'employeeId':    emp_id,
+                'name':          emp.get('name', ''),
+                'monthlySalary': salary,
+                'presentDays':   present_days,
+                'payableDays':   payable_days,
+                'advancePaid':   round(advance_paid, 2),
+                'extraPaid':     round(extra_paid, 2),
+                'netPayable':    net_payable,
+            })
+
+        return respond(200, {
+            'billingMonth':        month,
+            'totalEmployeesCount': len(employees),
+            'totalAdvancesPaid':   round(total_advances, 2),
+            'totalExtraPaid':      round(total_extra, 2),
+            'totalNetPayable':     round(total_net_payable, 2),
+            'employeeSummaries':   summaries,
+        })
+
+    except PermissionError as e:
+        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to fetch payroll summary'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def _query_gsi1(workshop_id, sk_prefix):
+    resp = payroll_table.query(
+        IndexName='GSI1',
+        KeyConditionExpression=Key('GSI1_PK').eq(f'WORKSHOP#{workshop_id}') &
+                               Key('GSI1_SK').begins_with(sk_prefix)
+    )
+    return resp.get('Items', [])
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+
+
+def get_claims_and_validate(event):
+    claims      = event['requestContext']['authorizer']['claims']
+    workshop_id = claims.get('custom:workshop_id', '')
+    user_sub    = claims.get('sub', '')
+    user_role   = claims.get('custom:role', '')
+    if not workshop_id:
+        raise PermissionError('workshop_id missing from token')
+    if user_role.lower() != 'admin':
+        raise PermissionError('Access denied: workshop-admin only')
+    return workshop_id, user_sub
+```
