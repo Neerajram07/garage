@@ -68,6 +68,138 @@ Auth:   Bearer {{token}}
 
 ---
 
+# STEP 1A: Create App User Silently (With Toggle & Custom Password)
+
+**Creates a Cognito app login and user profile, but suppresses the welcome email and uses a custom password.**
+
+```
+Method: POST
+URL:    {{base_url}}/admin/users
+Auth:   Bearer {{token}}
+```
+
+**Body (raw JSON):**
+```json
+{
+  "email":             "silence@themotocult.com",
+  "name":              "Silent Sam",
+  "role":              "ServiceAdvisor",
+  "monthlySalary":     18000,
+  "mobileNo":          "9876543211",
+  "createCredentials": false,
+  "password":          "SecretPass@999"
+}
+```
+
+**Expected Response (201):**
+```json
+{
+  "message":          "Employee created successfully",
+  "employeeId":        "xyz789-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "email":             "silence@themotocult.com",
+  "name":              "Silent Sam",
+  "role":              "ServiceAdvisor",
+  "monthlySalary":     18000,
+  "cognitoStatus":     "FORCE_CHANGE_PASSWORD",
+  "credentialsSent":   false,
+  "note":              "No email sent. Share credentials manually with the employee."
+}
+```
+
+---
+
+# STEP 1B: Disable / Enable App User Access
+
+**Admin can disable a user to revoke their app access instantly, or re-enable them.**
+
+```
+Method: PATCH
+URL:    {{base_url}}/admin/users/{{RAVI_SUB}}/status
+Auth:   Bearer {{token}}
+```
+
+**Body (raw JSON) — Disable:**
+```json
+{
+  "status": "Inactive"
+}
+```
+
+**Expected Response (200):**
+```json
+{
+  "userId":  "abc123-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "email":   "ravi.kumar@themotocult.com",
+  "status":  "Inactive",
+  "message": "User successfully marked as Inactive"
+}
+```
+
+**Body (raw JSON) — Re-enable:**
+```json
+{
+  "status": "Active"
+}
+```
+
+**Expected Response (200):**
+```json
+{
+  "userId":  "abc123-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "email":   "ravi.kumar@themotocult.com",
+  "status":  "Active",
+  "message": "User successfully marked as Active"
+}
+```
+
+---
+
+# STEP 1C: Get All Dynamic Roles
+
+**Retrieve all role definitions from DynamoDB to load dropdowns in your frontend.**
+
+```
+Method: GET
+URL:    {{base_url}}/admin/roles
+Auth:   Bearer {{token}}
+```
+
+**Expected Response (200):**
+```json
+{
+  "roles": [
+    { "roleName": "Staff",          "canLogin": false, "color": "gray",   "description": "Default role. No login credentials to the platform." },
+    { "roleName": "ServiceAdvisor", "canLogin": true,  "color": "blue",   "description": "Can only create new Job Cards." },
+    { "roleName": "ServiceManager", "canLogin": true,  "color": "green",  "description": "Can create and edit Job Cards, add spare parts, and handle billing." },
+    { "roleName": "HR",             "canLogin": true,  "color": "purple", "description": "Can manage payroll, mark attendance, and record advances." },
+    { "roleName": "Admin",          "canLogin": true,  "color": "red",    "description": "All permissions plus add employees, edit details, suspend or remove employees." }
+  ],
+  "count": 5
+}
+```
+
+---
+
+# STEP 1D: Hard Delete App User
+
+**Permanently delete an app user from Cognito and DynamoDB (use only if created by mistake).**
+
+```
+Method: DELETE
+URL:    {{base_url}}/admin/users/{{SILENT_SAM_SUB}}
+Auth:   Bearer {{token}}
+```
+
+**Expected Response (200):**
+```json
+{
+  "message": "User deleted successfully",
+  "userId":  "xyz789-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+}
+```
+
+---
+
 # STEP 2: Create Payroll-Only Employee (Helper — No App Access)
 
 **This employee has NO Cognito account. Only tracked for payroll.**
@@ -697,6 +829,10 @@ Auth:   Bearer {{token}}
 | # | Method | Endpoint | Purpose |
 |---|---|---|---|
 | 1 | POST | `/admin/users` | Create Ravi (app user + Cognito) |
+| 1A | POST | `/admin/users` | Create Sam (silently + custom password) |
+| 1B | PATCH | `/admin/users/{userId}/status` | Toggle user status (Active / Inactive) |
+| 1C | GET | `/admin/roles` | List all dynamic roles from DB |
+| 1D | DELETE | `/admin/users/{userId}` | Hard delete user from Cognito & DB |
 | 2 | POST | `/payroll/employees` | Create Muthu (payroll-only) |
 | 3 | GET | `/payroll/employees` | List all |
 | 4 | GET | `/payroll/employees?month=2026-05` | With salary breakdown |
@@ -706,7 +842,7 @@ Auth:   Bearer {{token}}
 | 8 | GET | `/payroll/advances?employeeId=EMP-A1B2C3D4` | List advances |
 | 9 | POST | `/payroll/extra-payments` | Record ₹500 overtime |
 | 10 | GET | `/payroll/extra-payments?employeeId=EMP-A1B2C3D4` | List extra payments |
-| 11 | PUT | `/payroll/employees/EMP-A1B2C3D4` | Update role + salary (audit written) |
+| 11 | PUT | `/payroll/employees/EMP-A1B2C3D4` | Update designation + salary (audit written) |
 | 12 | GET | `/payroll/employees/EMP-A1B2C3D4/history` | View change history |
 | 13 | GET | `/payroll/summary?month=2026-05` | Monthly summary |
 | 14 | PATCH | `/payroll/employees/EMP-A1B2C3D4/suspension` | Suspend → test block → reinstate |
