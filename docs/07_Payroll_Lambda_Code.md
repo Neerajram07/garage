@@ -1834,21 +1834,36 @@ For write endpoints replace `body` with a JSON string:
 **POST /payroll/employees**
 
 > Creates a payroll employee stored in `PayrollData`.
-> Does NOT create a Cognito account (payroll-only record).
-> employeeId format: `EMP-<shortUUID>`
+> **Admin-only endpoint.**
+>
+> **Two modes via `createCredentials` flag:**
+>
+> **Mode 1 — `createCredentials: false` (default)**
+> Payroll-only employee. No Cognito account. Cannot log in.
+> Use for: helpers, cleaners, probationary staff, daily wage workers.
+>
+> **Mode 2 — `createCredentials: true`**
+> Creates BOTH a payroll record AND a Cognito app login in one API call.
+> Requires: `email` (required), `password` (optional, defaults to `Welcome@1234!`)
+> Role must have `can_login: true` in the Roles table (Staff role is blocked).
+> Links EMPLOYEE# ↔ USER# automatically.
 
 ```python
 import boto3
 import os
 import json
-from decimal import Decimal
 import uuid
+from decimal import Decimal
 from datetime import datetime, timezone
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 dynamodb      = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+cognito       = boto3.client('cognito-idp', region_name=os.environ['REGION'])
 payroll_table = dynamodb.Table(os.environ['PAYROLL_TABLE_NAME'])
+main_table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
 
+USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
 HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
 
 def lambda_handler(event, context):
@@ -1858,6 +1873,7 @@ def lambda_handler(event, context):
         body   = json.loads(event.get('body', '{}'))
         errors = {}
 
+        # ── Basic field validation ────────────────────────────────────────────
         if not body.get('name', '').strip():
             errors['name'] = ['name is required']
         if not body.get('role', '').strip():
@@ -1874,13 +1890,38 @@ def lambda_handler(event, context):
             except (ValueError, TypeError):
                 errors['monthlySalary'] = ['monthlySalary must be a valid number']
 
+        create_credentials = bool(body.get('createCredentials', False))
+
+        # ── If createCredentials=true, validate extra fields ──────────────────
+        if create_credentials:
+            if not body.get('email', '').strip():
+                errors['email'] = ['email is required when createCredentials is true']
+
         if errors:
             return respond(400, {'message': 'Validation failed', 'code': 'VALIDATION_ERROR', 'details': errors})
 
-        emp_id = 'EMP-' + str(uuid.uuid4())[:8].upper()
-        now    = datetime.now(timezone.utc).isoformat()
+        # ── Validate role against DynamoDB roles table ────────────────────────
+        role_name = body['role'].strip()
+        role_resp = main_table.get_item(Key={'PK': 'ROLES', 'SK': f'ROLE#{role_name}'})
+        if 'Item' not in role_resp:
+            return respond(400, {
+                'message': f'Invalid role: {role_name}. Call GET /admin/roles to see valid roles.',
+                'code': 'INVALID_ROLE'
+            })
+        role_item = role_resp['Item']
 
-        item = {
+        # Block Staff role from getting credentials (can_login=false in DB)
+        if create_credentials and not role_item.get('can_login', True):
+            return respond(422, {
+                'message': f'Role "{role_name}" does not support app login. Use createCredentials: false for this role.',
+                'code': 'ROLE_CANNOT_LOGIN'
+            })
+
+        now    = datetime.now(timezone.utc).isoformat()
+        emp_id = 'EMP-' + str(uuid.uuid4())[:8].upper()
+
+        # ── STEP 1: Create EMPLOYEE# record in PayrollData ───────────────────
+        emp_item = {
             'PK':             f'WORKSHOP#{workshop_id}',
             'SK':             f'EMPLOYEE#{emp_id}',
             'GSI1_PK':        f'WORKSHOP#{workshop_id}',
@@ -1889,26 +1930,114 @@ def lambda_handler(event, context):
             'employee_id':    emp_id,
             'workshop_id':    workshop_id,
             'name':           body['name'].strip(),
-            'role':           body['role'].strip(),
+            'role':           role_name,
             'monthly_salary': Decimal(str(salary)),
             'suspended':      False,
-            'cognito_sub':    None,   # null until Admin promotes this employee to app user
+            'cognito_sub':    None,   # updated below if createCredentials=true
             'created_by':     user_sub,
             'created_at':     now,
             'updated_at':     now,
         }
-        payroll_table.put_item(Item=item)
+        payroll_table.put_item(Item=emp_item)
 
-        return respond(201, {
-            'employeeId':    emp_id,
-            'name':          item['name'],
-            'role':          item['role'],
-            'monthlySalary': salary,
-            'suspended':     False,
-            'status':        'Active',
-            'createdAt':     now,
-            'updatedAt':     now,
-        })
+        # ── STEP 2 (conditional): Create Cognito + USER# in MotoCultData ──────
+        cognito_sub    = None
+        cognito_status = None
+
+        if create_credentials:
+            email    = body['email'].strip().lower()
+            password = body.get('password', 'Welcome@1234!').strip() or 'Welcome@1234!'
+
+            # Create Cognito user
+            try:
+                cog_resp = cognito.admin_create_user(
+                    UserPoolId=USER_POOL_ID,
+                    Username=email,
+                    TemporaryPassword=password,
+                    DesiredDeliveryMediums=['EMAIL'],
+                    UserAttributes=[
+                        {'Name': 'email',              'Value': email},
+                        {'Name': 'name',               'Value': body['name'].strip()},
+                        {'Name': 'email_verified',     'Value': 'true'},
+                        {'Name': 'custom:workshop_id', 'Value': workshop_id},
+                        {'Name': 'custom:role',        'Value': role_name},
+                    ]
+                )
+                cog_user       = cog_resp['User']
+                cognito_sub    = next((a['Value'] for a in cog_user['Attributes'] if a['Name'] == 'sub'), None)
+                cognito_status = cog_user['UserStatus']
+
+            except ClientError as e:
+                # Rollback the EMPLOYEE# record we just created
+                payroll_table.delete_item(Key={
+                    'PK': f'WORKSHOP#{workshop_id}',
+                    'SK': f'EMPLOYEE#{emp_id}'
+                })
+                if e.response['Error']['Code'] == 'UsernameExistsException':
+                    return respond(409, {'message': f'Email {email} already exists in Cognito', 'code': 'USER_ALREADY_EXISTS'})
+                print(f'Cognito error: {e}')
+                return respond(500, {'message': 'Failed to create Cognito user. Payroll record rolled back.', 'code': 'COGNITO_ERROR'})
+
+            # Create USER# in MotoCultData
+            try:
+                main_table.put_item(Item={
+                    'PK':                  f'WORKSHOP#{workshop_id}',
+                    'SK':                  f'USER#{cognito_sub}',
+                    'GSI1_PK':             f'USER#{cognito_sub}',
+                    'GSI1_SK':             '#PROFILE',
+                    'entity_type':         'USER',
+                    'cognito_sub':         cognito_sub,
+                    'email':               email,
+                    'name':                body['name'].strip(),
+                    'role':                role_name,
+                    'workshop_id':         workshop_id,
+                    'monthly_salary':      Decimal(str(salary)),
+                    'status':              'Active',
+                    'payroll_employee_id': emp_id,    # back-link to PayrollData
+                    'created_by':          user_sub,
+                    'created_at':          now,
+                    'updated_at':          now,
+                })
+            except ClientError as e:
+                # Rollback both Cognito and PayrollData
+                try:
+                    cognito.admin_delete_user(UserPoolId=USER_POOL_ID, Username=email)
+                except Exception:
+                    pass
+                payroll_table.delete_item(Key={
+                    'PK': f'WORKSHOP#{workshop_id}',
+                    'SK': f'EMPLOYEE#{emp_id}'
+                })
+                print(f'DynamoDB error: {e}')
+                return respond(500, {'message': 'Failed to create user profile. All changes rolled back.', 'code': 'DB_ERROR'})
+
+            # Update EMPLOYEE# to store cognito_sub (link)
+            payroll_table.update_item(
+                Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'EMPLOYEE#{emp_id}'},
+                UpdateExpression='SET cognito_sub = :cs, updated_at = :ua',
+                ExpressionAttributeValues={':cs': cognito_sub, ':ua': now}
+            )
+
+        # ── Return response ───────────────────────────────────────────────────
+        response_body = {
+            'employeeId':         emp_id,
+            'name':               emp_item['name'],
+            'role':               role_name,
+            'monthlySalary':      salary,
+            'suspended':          False,
+            'status':             'Active',
+            'createCredentials':  create_credentials,
+            'isAppUser':          create_credentials,
+            'createdAt':          now,
+            'updatedAt':          now,
+        }
+        if create_credentials:
+            response_body['cognitoSub']    = cognito_sub
+            response_body['cognitoStatus'] = cognito_status
+            response_body['email']         = body['email'].strip().lower()
+            response_body['note']          = f'Welcome email with temporary password sent to {body["email"].strip().lower()}'
+
+        return respond(201, response_body)
 
     except PermissionError as e:
         return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
@@ -1932,7 +2061,7 @@ def get_claims_and_validate(event):
     if not workshop_id:
         raise PermissionError('workshop_id missing from token')
     if user_role.lower() != 'admin':
-        raise PermissionError('Access denied: workshop-admin only')
+        raise PermissionError('Access denied: Admin only')
     return workshop_id, user_sub
 ```
 

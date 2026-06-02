@@ -167,10 +167,12 @@ from botocore.exceptions import ClientError
 # Two clients: one for Cognito, one for DynamoDB
 cognito  = boto3.client('cognito-idp', region_name=os.environ['REGION'])
 dynamodb = boto3.resource('dynamodb',  region_name=os.environ['REGION'])
-table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+table         = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
 
-USER_POOL_ID  = os.environ['COGNITO_USER_POOL_ID']
-ALLOWED_ROLES = ['Admin', 'ServiceAdvisor', 'Technician', 'Receptionist']
+USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
+
+# Roles are NOT hardcoded. They are fetched from DynamoDB at runtime.
+# Seed initial roles: see PART 10 → Role Seed Script below.
 
 HEADERS = {
     'Content-Type': 'application/json',
@@ -195,14 +197,23 @@ def lambda_handler(event, context):
         body   = json.loads(event.get('body', '{}'))
         errors = {}
 
+        # ── Fetch allowed roles from DynamoDB (dynamic, not hardcoded) ───────
+        from boto3.dynamodb.conditions import Key
+        roles_resp    = table.query(
+            KeyConditionExpression=Key('PK').eq('ROLES') & Key('SK').begins_with('ROLE#')
+        )
+        roles_data    = roles_resp.get('Items', [])
+        # Only roles with can_login=True are allowed for app user creation
+        allowed_roles = [r['role_name'] for r in roles_data if r.get('can_login', True)]
+
         if not body.get('email'):
             errors['email'] = ['email is required']
         if not body.get('name'):
             errors['name']  = ['name is required']
         if not body.get('role'):
             errors['role']  = ['role is required']
-        elif body['role'] not in ALLOWED_ROLES:
-            errors['role']  = [f"role must be one of: {ALLOWED_ROLES}"]
+        elif body['role'] not in allowed_roles:
+            errors['role']  = [f"role must be one of: {allowed_roles}"]
         if not body.get('monthlySalary'):
             errors['monthlySalary'] = ['monthlySalary is required']
         else:
@@ -502,7 +513,180 @@ Go to Lambda → `fn-AdminCreateUser` → **Test** tab → Create event:
 
 ---
 
-# PART 10: Manage App Users (Disable / Delete)
+# PART 10: Roles Setup (Dynamic Roles from DynamoDB)
+
+## Why Dynamic Roles?
+
+Roles are stored in `MotoCultData` table as `ROLE#` records.
+- ✅ Add a new role anytime — zero code changes, zero redeployment
+- ✅ Frontend calls `GET /admin/roles` to populate role dropdowns automatically
+- ✅ Lambda validates against the same DB record — always in sync
+
+---
+
+## Role Data Structure
+
+| Attribute | Value | Notes |
+|---|---|---|
+| PK | `ROLES` | Global — not per workshop |
+| SK | `ROLE#Admin` | e.g. `ROLE#HR`, `ROLE#ServiceAdvisor` |
+| role_name | `Admin` | Exact string used in JWT `custom:role` |
+| can_login | `true` / `false` | **false = Staff (payroll-only, no app access)** |
+| description | String | Shown in frontend role guide |
+| color | String | e.g. `red`, `blue`, `green` |
+
+---
+
+## Seed Script — Run Once in AWS Lambda Console
+
+Go to **Lambda → Create a one-time test function** OR run this from the AWS CLI.
+Paste into the Lambda test event body and run once to seed all roles:
+
+```python
+import boto3
+from datetime import datetime, timezone
+
+dynamodb = boto3.resource('dynamodb', region_name='ap-south-2')
+table    = dynamodb.Table('MotoCultData')   # <-- your table name
+
+roles = [
+    {
+        'role_name':   'Staff',
+        'can_login':   False,   # Payroll-only. No app credentials.
+        'description': 'Default role. No login credentials to the platform.',
+        'color':       'gray',
+        'sort_order':  1,
+    },
+    {
+        'role_name':   'ServiceAdvisor',
+        'can_login':   True,
+        'description': 'Can only create new Job Cards.',
+        'color':       'blue',
+        'sort_order':  2,
+    },
+    {
+        'role_name':   'ServiceManager',
+        'can_login':   True,
+        'description': 'Can create and edit Job Cards, add spare parts, and handle billing.',
+        'color':       'green',
+        'sort_order':  3,
+    },
+    {
+        'role_name':   'HR',
+        'can_login':   True,
+        'description': 'Can manage payroll, mark attendance, and record advances.',
+        'color':       'purple',
+        'sort_order':  4,
+    },
+    {
+        'role_name':   'Admin',
+        'can_login':   True,
+        'description': 'All permissions plus add employees, edit details, suspend or remove employees.',
+        'color':       'red',
+        'sort_order':  5,
+    },
+]
+
+now = datetime.now(timezone.utc).isoformat()
+for role in roles:
+    table.put_item(Item={
+        'PK':          'ROLES',
+        'SK':          f"ROLE#{role['role_name']}",
+        'role_name':   role['role_name'],
+        'can_login':   role['can_login'],
+        'description': role['description'],
+        'color':       role['color'],
+        'sort_order':  role['sort_order'],
+        'created_at':  now,
+    })
+    print(f"Seeded: {role['role_name']}")
+
+print('All roles seeded successfully.')
+```
+
+> **How to run:** Go to Lambda → your `fn-AdminCreateUser` → **Test** tab → paste above as a standalone script in a new test Lambda or run it locally with your AWS credentials.
+
+---
+
+## fn-Admin-GetRoles
+**GET /admin/roles**
+
+> Returns the full list of roles from DynamoDB.
+> Frontend uses this to populate role dropdowns dynamically.
+> Admin-only endpoint.
+
+```python
+import boto3
+import os
+import json
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+dynamodb = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        claims      = event['requestContext']['authorizer']['claims']
+        user_role   = claims.get('custom:role', '')
+        workshop_id = claims.get('custom:workshop_id', '')
+
+        if not workshop_id:
+            return respond(403, {'message': 'workshop_id missing from token', 'code': 'FORBIDDEN'})
+        if user_role.lower() != 'admin':
+            return respond(403, {'message': 'Only Admin can view roles', 'code': 'FORBIDDEN'})
+
+        resp  = table.query(
+            KeyConditionExpression=Key('PK').eq('ROLES') & Key('SK').begins_with('ROLE#')
+        )
+        items = resp.get('Items', [])
+
+        # Sort by sort_order for consistent UI ordering
+        items.sort(key=lambda x: x.get('sort_order', 99))
+
+        roles = [
+            {
+                'roleName':    r['role_name'],
+                'canLogin':    r.get('can_login', True),
+                'description': r.get('description', ''),
+                'color':       r.get('color', 'gray'),
+            }
+            for r in items
+        ]
+
+        return respond(200, {'roles': roles, 'count': len(roles)})
+
+    except ClientError as e:
+        print(f'DynamoDB error: {e}')
+        return respond(500, {'message': 'Failed to fetch roles'})
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+```
+
+**Expected Response:**
+```json
+{
+  "roles": [
+    { "roleName": "Staff",          "canLogin": false, "color": "gray",   "description": "Default role. No login credentials to the platform." },
+    { "roleName": "ServiceAdvisor", "canLogin": true,  "color": "blue",   "description": "Can only create new Job Cards." },
+    { "roleName": "ServiceManager", "canLogin": true,  "color": "green",  "description": "Can create and edit Job Cards, add spare parts, and handle billing." },
+    { "roleName": "HR",             "canLogin": true,  "color": "purple", "description": "Can manage payroll, mark attendance, and record advances." },
+    { "roleName": "Admin",          "canLogin": true,  "color": "red",    "description": "All permissions plus add employees, edit details, suspend or remove employees." }
+  ],
+  "count": 5
+}
+```
+
+---
+
+# PART 11: Manage App Users (Disable / Delete)
 
 When an employee leaves the company, you need to revoke their app access.
 
