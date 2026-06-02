@@ -162,26 +162,23 @@ import os
 import json
 from decimal import Decimal
 from datetime import datetime, timezone
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-# Two clients: one for Cognito, one for DynamoDB
 cognito  = boto3.client('cognito-idp', region_name=os.environ['REGION'])
 dynamodb = boto3.resource('dynamodb',  region_name=os.environ['REGION'])
-table         = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
 
 USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
 
-# Roles are NOT hardcoded. They are fetched from DynamoDB at runtime.
-# Seed initial roles: see PART 10 → Role Seed Script below.
+# Roles are fetched from DynamoDB at runtime (not hardcoded).
+# Seed roles first — see PART 10: Roles Setup.
 
-HEADERS = {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-}
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
 
 def lambda_handler(event, context):
     try:
-        # ── Step 1: Verify the caller is an Admin ───────────────────────────
+        # ── Step 1: Verify Admin ─────────────────────────────────────────────
         claims      = event['requestContext']['authorizer']['claims']
         workshop_id = claims.get('custom:workshop_id', '')
         caller_role = claims.get('custom:role', '')
@@ -189,31 +186,26 @@ def lambda_handler(event, context):
 
         if not workshop_id:
             return respond(403, {'message': 'workshop_id missing from token', 'code': 'FORBIDDEN'})
-
         if caller_role.lower() != 'admin':
             return respond(403, {'message': 'Only Admin can create users', 'code': 'FORBIDDEN'})
 
-        # ── Step 2: Read and validate the request body ──────────────────────
+        # ── Step 2: Parse body ───────────────────────────────────────────────
         body   = json.loads(event.get('body', '{}'))
         errors = {}
 
-        # ── Fetch allowed roles from DynamoDB (dynamic, not hardcoded) ───────
-        from boto3.dynamodb.conditions import Key
-        roles_resp    = table.query(
-            KeyConditionExpression=Key('PK').eq('ROLES') & Key('SK').begins_with('ROLE#')
-        )
-        roles_data    = roles_resp.get('Items', [])
-        # Only roles with can_login=True are allowed for app user creation
-        allowed_roles = [r['role_name'] for r in roles_data if r.get('can_login', True)]
+        # createCredentials toggle:
+        #   true  (default) → Cognito account created + welcome email sent to employee
+        #   false           → Cognito account created silently, NO email sent
+        #                     Admin shares credentials manually
+        create_credentials = bool(body.get('createCredentials', True))
 
-        if not body.get('email'):
+        # ── Step 3: Validate required fields ────────────────────────────────
+        if not body.get('email', '').strip():
             errors['email'] = ['email is required']
-        if not body.get('name'):
+        if not body.get('name', '').strip():
             errors['name']  = ['name is required']
-        if not body.get('role'):
+        if not body.get('role', '').strip():
             errors['role']  = ['role is required']
-        elif body['role'] not in allowed_roles:
-            errors['role']  = [f"role must be one of: {allowed_roles}"]
         if not body.get('monthlySalary'):
             errors['monthlySalary'] = ['monthlySalary is required']
         else:
@@ -225,62 +217,66 @@ def lambda_handler(event, context):
                 errors['monthlySalary'] = ['monthlySalary must be a number']
 
         if errors:
+            return respond(400, {'message': 'Validation failed', 'code': 'VALIDATION_ERROR', 'details': errors})
+
+        # ── Step 4: Validate role from DynamoDB ──────────────────────────────
+        role_name = body['role'].strip()
+        role_item_resp = table.get_item(Key={'PK': 'ROLES', 'SK': f'ROLE#{role_name}'})
+        if 'Item' not in role_item_resp:
             return respond(400, {
-                'message': 'Validation failed',
-                'code':    'VALIDATION_ERROR',
-                'details': errors
+                'message': f'Invalid role: "{role_name}". Call GET /admin/roles to see valid roles.',
+                'code':    'INVALID_ROLE'
+            })
+        role_item = role_item_resp['Item']
+
+        # Staff role cannot log in — they go through POST /payroll/employees
+        if not role_item.get('can_login', True):
+            return respond(422, {
+                'message': f'Role "{role_name}" does not support app login. Use POST /payroll/employees for Staff members.',
+                'code':    'ROLE_CANNOT_LOGIN'
             })
 
-        email          = body['email'].strip().lower()
-        name           = body['name'].strip()
-        role           = body['role']
-        # Convert to Decimal for DynamoDB (boto3 doesn't accept float)
+        email         = body['email'].strip().lower()
+        name          = body['name'].strip()
         monthly_salary = Decimal(str(body['monthlySalary']))
-        mobile_no      = body.get('mobileNo', '')
+        mobile_no     = body.get('mobileNo', '')
+        # Custom password optional — defaults to Welcome@1234!
+        password      = body.get('password', 'Welcome@1234!').strip() or 'Welcome@1234!'
 
-        # ── Step 3: Create user in Cognito ──────────────────────────────────
-        # This creates the LOGIN CREDENTIALS for the employee
+        # ── Step 5: Create user in Cognito ───────────────────────────────────
         try:
-            cognito_response = cognito.admin_create_user(
-                UserPoolId=USER_POOL_ID,
-                Username=email,                        # Email is the username
-                TemporaryPassword='Welcome@1234!',     # Employee must change this on first login
-                DesiredDeliveryMediums=['EMAIL'],      # REQUIRED: Tells Cognito to send the welcome email
-                UserAttributes=[
+            cognito_kwargs = {
+                'UserPoolId':        USER_POOL_ID,
+                'Username':          email,
+                'TemporaryPassword': password,
+                'UserAttributes': [
                     {'Name': 'email',              'Value': email},
                     {'Name': 'name',               'Value': name},
                     {'Name': 'email_verified',     'Value': 'true'},
                     {'Name': 'custom:workshop_id', 'Value': workshop_id},
-                    {'Name': 'custom:role',        'Value': role},
+                    {'Name': 'custom:role',        'Value': role_name},
                 ]
-            )
-            cognito_user = cognito_response['User']
-            cognito_sub  = next(
-                (attr['Value'] for attr in cognito_user['Attributes'] if attr['Name'] == 'sub'),
-                None
-            )
-            cognito_status = cognito_user['UserStatus']  # Will be FORCE_CHANGE_PASSWORD
+            }
+            if create_credentials:
+                cognito_kwargs['DesiredDeliveryMediums'] = ['EMAIL']   # Send welcome email
+            else:
+                cognito_kwargs['MessageAction'] = 'SUPPRESS'            # Silent — no email
+
+            cog_resp       = cognito.admin_create_user(**cognito_kwargs)
+            cognito_user   = cog_resp['User']
+            cognito_sub    = next((a['Value'] for a in cognito_user['Attributes'] if a['Name'] == 'sub'), None)
+            cognito_status = cognito_user['UserStatus']
 
         except ClientError as e:
             error_code = e.response['Error']['Code']
-
             if error_code == 'UsernameExistsException':
-                return respond(409, {
-                    'message': f'An account with email {email} already exists',
-                    'code':    'USER_ALREADY_EXISTS'
-                })
-
+                return respond(409, {'message': f'An account with email {email} already exists', 'code': 'USER_ALREADY_EXISTS'})
             if error_code == 'InvalidPasswordException':
-                return respond(400, {
-                    'message': 'Temporary password does not meet Cognito policy requirements',
-                    'code':    'INVALID_PASSWORD'
-                })
-
-            print(f'Cognito error creating user: {e}')
+                return respond(400, {'message': 'Password does not meet Cognito policy requirements', 'code': 'INVALID_PASSWORD'})
+            print(f'Cognito error: {e}')
             return respond(500, {'message': 'Failed to create user in Cognito', 'code': 'COGNITO_ERROR'})
 
-        # ── Step 4: Write the USER record to DynamoDB ───────────────────────
-        # This stores the employee's profile (name, role, salary, workshop)
+        # ── Step 6: Write USER# to DynamoDB ─────────────────────────────────
         now = datetime.now(timezone.utc).isoformat()
         try:
             table.put_item(Item={
@@ -292,7 +288,7 @@ def lambda_handler(event, context):
                 'cognito_sub':    cognito_sub,
                 'email':          email,
                 'name':           name,
-                'role':           role,
+                'role':           role_name,
                 'workshop_id':    workshop_id,
                 'monthly_salary': monthly_salary,
                 'mobile_no':      mobile_no,
@@ -302,32 +298,29 @@ def lambda_handler(event, context):
                 'updated_at':     now,
             })
         except ClientError as e:
-            # IMPORTANT: If DynamoDB write fails, rollback by deleting the Cognito user
-            print(f'DynamoDB write failed: {e}. Rolling back Cognito user creation.')
+            # Rollback Cognito if DynamoDB fails
+            print(f'DynamoDB write failed: {e}. Rolling back Cognito.')
             try:
                 cognito.admin_delete_user(UserPoolId=USER_POOL_ID, Username=email)
-                print(f'Cognito user {email} rolled back successfully.')
-            except Exception as rollback_error:
-                print(f'Rollback failed: {rollback_error}')
-
+            except Exception as rb_err:
+                print(f'Rollback failed: {rb_err}')
             return respond(500, {'message': 'Failed to save user profile. Please try again.', 'code': 'DB_ERROR'})
 
-        # ── Step 5: Return success ──────────────────────────────────────────
+        # ── Step 7: Return success ───────────────────────────────────────────
         return respond(201, {
-            'message':       'Employee created successfully',
-            'employeeId':    cognito_sub,
-            'email':         email,
-            'name':          name,
-            'role':          role,
-            'monthlySalary': monthly_salary,
-            'workshopId':    workshop_id,
-            'cognitoStatus': cognito_status,   # FORCE_CHANGE_PASSWORD
-            'createdAt':     now,
-            'note':          f'A welcome email with temporary password has been sent to {email}'
+            'message':          'Employee created successfully',
+            'employeeId':        cognito_sub,
+            'email':             email,
+            'name':              name,
+            'role':              role_name,
+            'monthlySalary':     float(body['monthlySalary']),
+            'workshopId':        workshop_id,
+            'cognitoStatus':     cognito_status,
+            'credentialsSent':   create_credentials,
+            'createdAt':         now,
+            'note':              f'Welcome email sent to {email}' if create_credentials else 'No email sent. Share credentials manually with the employee.',
         })
 
-    except PermissionError as e:
-        return respond(403, {'message': str(e), 'code': 'FORBIDDEN'})
     except Exception as e:
         print(f'Unexpected error: {e}')
         return respond(500, {'message': 'Internal server error'})
@@ -341,7 +334,10 @@ def respond(status_code, body):
     }
 ```
 
+
 ---
+
+
 
 # PART 4: What Happens Behind the Scenes
 

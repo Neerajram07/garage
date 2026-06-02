@@ -82,7 +82,7 @@ Auth:   Bearer {{token}}
 ```json
 {
   "name":          "Muthu Selvam",
-  "role":          "Workshop Helper",
+  "designation":   "Workshop Helper",
   "monthlySalary": 12000
 }
 ```
@@ -92,10 +92,12 @@ Auth:   Bearer {{token}}
 {
   "employeeId":    "EMP-A1B2C3D4",
   "name":          "Muthu Selvam",
-  "role":          "Workshop Helper",
+  "role":          "Staff",
+  "designation":   "Workshop Helper",
   "monthlySalary": 12000,
   "suspended":     false,
-  "status":        "Active"
+  "status":        "Active",
+  "isAppUser":     false
 }
 ```
 
@@ -118,7 +120,8 @@ Auth:   Bearer {{token}}
     {
       "employeeId":  "EMP-A1B2C3D4",
       "name":        "Muthu Selvam",
-      "role":        "Workshop Helper",
+      "role":        "Staff",
+      "designation": "Workshop Helper",
       "isAppUser":   false,
       "cognitoSub":  null
     }
@@ -393,10 +396,10 @@ URL:    {{base_url}}/payroll/employees/EMP-A1B2C3D4
 Auth:   Bearer {{token}}
 ```
 
-**Body (raw JSON) — promote his role and give a raise:**
+**Body (raw JSON) — promote his designation and give a raise:**
 ```json
 {
-  "role":          "Senior Workshop Helper",
+  "designation":   "Senior Workshop Helper",
   "monthlySalary": 14000
 }
 ```
@@ -406,7 +409,8 @@ Auth:   Bearer {{token}}
 {
   "employeeId":    "EMP-A1B2C3D4",
   "name":          "Muthu Selvam",
-  "role":          "Senior Workshop Helper",
+  "role":          "Staff",
+  "designation":   "Senior Workshop Helper",
   "monthlySalary": 14000,
   "suspended":     false,
   "auditWritten":  true
@@ -430,15 +434,16 @@ Auth:   Bearer {{token}}
 {
   "employeeId":    "EMP-A1B2C3D4",
   "name":          "Muthu Selvam",
-  "role":          "Senior Workshop Helper",
+  "role":          "Staff",
+  "designation":   "Senior Workshop Helper",
   "monthlySalary": 14000,
   "totalChanges":  1,
   "history": [
     {
       "changedAt":  "2026-05-30T...",
       "changedBy":  "<admin-sub>",
-      "oldValues":  { "role": "Workshop Helper", "monthlySalary": 12000 },
-      "newValues":  { "role": "Senior Workshop Helper", "monthlySalary": 14000 }
+      "oldValues":  { "designation": "Workshop Helper", "monthlySalary": 12000 },
+      "newValues":  { "designation": "Senior Workshop Helper", "monthlySalary": 14000 }
     }
   ]
 }
@@ -670,7 +675,7 @@ Auth:   Bearer {{token}}
 ```json
 {
   "name":          "Dummy Test Employee",
-  "role":          "Temp Worker",
+  "designation":   "Temp Worker",
   "monthlySalary": 8000
 }
 ```
