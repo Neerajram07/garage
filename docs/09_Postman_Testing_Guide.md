@@ -200,6 +200,44 @@ Auth:   Bearer {{token}}
 
 ---
 
+# STEP 1E: Update App User Profile
+
+**Updates an app user's profile details. Synchronizes name and role changes to Cognito automatically.**
+
+```
+Method: PUT
+URL:    {{base_url}}/admin/users/{{RAVI_SUB}}
+Auth:   Bearer {{token}}
+```
+
+**Body (raw JSON):**
+```json
+{
+  "name":          "Ravi Kumar Senior",
+  "role":          "ServiceAdvisor",
+  "monthlySalary": 25000,
+  "mobileNo":      "9876543210"
+}
+```
+
+**Expected Response (200):**
+```json
+{
+  "message":       "User profile updated successfully",
+  "userId":        "abc123-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "email":         "ravi.kumar@themotocult.com",
+  "name":          "Ravi Kumar Senior",
+  "role":          "ServiceAdvisor",
+  "monthlySalary": 25000,
+  "mobileNo":      "9876543210",
+  "updatedAt":     "2026-06-03T..."
+}
+```
+
+---
+
+---
+
 # STEP 2: Create Payroll-Only Employee (Helper — No App Access)
 
 **This employee has NO Cognito account. Only tracked for payroll.**
@@ -833,6 +871,7 @@ Auth:   Bearer {{token}}
 | 1B | PATCH | `/admin/users/{userId}/status` | Toggle user status (Active / Inactive) |
 | 1C | GET | `/admin/roles` | List all dynamic roles from DB |
 | 1D | DELETE | `/admin/users/{userId}` | Hard delete user from Cognito & DB |
+| 1E | PUT | `/admin/users/{userId}` | Update user profile details (sync with Cognito) |
 | 2 | POST | `/payroll/employees` | Create Muthu (payroll-only) |
 | 3 | GET | `/payroll/employees` | List all |
 | 4 | GET | `/payroll/employees?month=2026-05` | With salary breakdown |

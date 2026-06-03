@@ -834,3 +834,161 @@ def lambda_handler(event, context):
 def respond(status_code, body):
     return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
 ```
+
+---
+
+### 3. fn-Admin-UpdateUser
+**PUT /admin/users/{userId}**
+
+> Update an app user's name, role, salary, or mobile number.
+> Synchronizes name and role modifications to Cognito instantly.
+> **Admin-only endpoint.**
+
+```python
+import boto3
+import os
+import json
+from decimal import Decimal
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+cognito  = boto3.client('cognito-idp', region_name=os.environ['REGION'])
+dynamodb = boto3.resource('dynamodb',  region_name=os.environ['REGION'])
+table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+
+USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
+HEADERS = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+def lambda_handler(event, context):
+    try:
+        # ── Step 1: Verify Admin ─────────────────────────────────────────────
+        claims      = event['requestContext']['authorizer']['claims']
+        workshop_id = claims.get('custom:workshop_id', '')
+        caller_role = claims.get('custom:role', '')
+
+        if not workshop_id:
+            return respond(403, {'message': 'workshop_id missing from token', 'code': 'FORBIDDEN'})
+        if caller_role.lower() != 'admin':
+            return respond(403, {'message': 'Only Admin can update users', 'code': 'FORBIDDEN'})
+
+        # ── Step 2: Parse path and body ──────────────────────────────────────
+        user_id = event['pathParameters']['userId']
+        body    = json.loads(event.get('body', '{}'))
+        errors  = {}
+
+        # ── Step 3: Fetch existing user profile ──────────────────────────────
+        user_resp = table.get_item(Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'USER#{user_id}'})
+        if 'Item' not in user_resp:
+            return respond(404, {'message': 'User not found in workshop', 'code': 'USER_NOT_FOUND'})
+        user_profile = user_resp['Item']
+        email = user_profile.get('email', '')
+
+        # ── Step 4: Validate update attributes ───────────────────────────────
+        update_expr = []
+        expr_values = {}
+        expr_names  = {}
+        cognito_attrs = []
+
+        if 'name' in body:
+            name = body['name'].strip()
+            if not name:
+                errors['name'] = ['name cannot be empty']
+            else:
+                update_expr.append('#nm = :nm')
+                expr_names['#nm'] = 'name'
+                expr_values[':nm'] = name
+                cognito_attrs.append({'Name': 'name', 'Value': name})
+
+        if 'role' in body:
+            role_name = body['role'].strip()
+            if not role_name:
+                errors['role'] = ['role cannot be empty']
+            else:
+                # Validate role exists in DB
+                role_resp = table.get_item(Key={'PK': 'ROLES', 'SK': f'ROLE#{role_name}'})
+                if 'Item' not in role_resp:
+                    errors['role'] = [f'Invalid role: {role_name}']
+                else:
+                    role_item = role_resp['Item']
+                    if not role_item.get('can_login', True):
+                        errors['role'] = [f'Role "{role_name}" does not support app login']
+                    else:
+                        update_expr.append('role = :role')
+                        expr_values[':role'] = role_name
+                        cognito_attrs.append({'Name': 'custom:role', 'Value': role_name})
+
+        if 'monthlySalary' in body:
+            try:
+                salary = float(body['monthlySalary'])
+                if salary <= 0:
+                    errors['monthlySalary'] = ['monthlySalary must be greater than 0']
+                else:
+                    update_expr.append('monthly_salary = :sal')
+                    expr_values[':sal'] = Decimal(str(salary))
+            except (ValueError, TypeError):
+                errors['monthlySalary'] = ['monthlySalary must be a valid number']
+
+        if 'mobileNo' in body:
+            mobile_no = body['mobileNo'].strip()
+            update_expr.append('mobile_no = :mob')
+            expr_values[':mob'] = mobile_no
+
+        if errors:
+            return respond(400, {'message': 'Validation failed', 'code': 'VALIDATION_ERROR', 'details': errors})
+
+        if not update_expr:
+            return respond(400, {'message': 'No fields provided to update', 'code': 'NO_FIELDS'})
+
+        # ── Step 5: Update Cognito if name/role changed ──────────────────────
+        if cognito_attrs and email:
+            try:
+                cognito.admin_update_user_attributes(
+                    UserPoolId=USER_POOL_ID,
+                    Username=email,
+                    UserAttributes=cognito_attrs
+                )
+            except ClientError as e:
+                print(f"Cognito Error: {e}")
+                return respond(500, {'message': 'Failed to update user login attributes in Cognito', 'code': 'COGNITO_ERROR'})
+
+        # ── Step 6: Update DynamoDB USER# profile ─────────────────────────────
+        now = datetime.now(timezone.utc).isoformat()
+        update_expr.append('updated_at = :ua')
+        expr_values[':ua'] = now
+
+        update_kwargs = {
+            'Key': {'PK': f'WORKSHOP#{workshop_id}', 'SK': f'USER#{user_id}'},
+            'UpdateExpression': 'SET ' + ', '.join(update_expr),
+            'ExpressionAttributeValues': expr_values,
+            'ReturnValues': 'ALL_NEW',
+        }
+        if expr_names:
+            update_kwargs['ExpressionAttributeNames'] = expr_names
+
+        try:
+            result = table.update_item(**update_kwargs)
+            updated_profile = result.get('Attributes', {})
+        except ClientError as e:
+            print(f"DynamoDB Error: {e}")
+            return respond(500, {'message': 'Failed to update user profile in DynamoDB', 'code': 'DB_ERROR'})
+
+        # ── Step 7: Return success ───────────────────────────────────────────
+        return respond(200, {
+            'message':       'User profile updated successfully',
+            'userId':        user_id,
+            'email':         updated_profile.get('email', ''),
+            'name':          updated_profile.get('name', ''),
+            'role':          updated_profile.get('role', ''),
+            'monthlySalary': float(updated_profile.get('monthly_salary', 0)),
+            'mobileNo':      updated_profile.get('mobile_no', ''),
+            'updatedAt':     now,
+        })
+
+    except Exception as e:
+        print(f'Unexpected error: {e}')
+        return respond(500, {'message': 'Internal server error'})
+
+def respond(status_code, body):
+    return {'statusCode': status_code, 'headers': HEADERS, 'body': json.dumps(body, default=str)}
+```
+
