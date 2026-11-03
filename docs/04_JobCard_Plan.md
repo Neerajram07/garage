@@ -117,10 +117,11 @@ created_at    : "2026-05-24T15:50:00Z"
 |---|---|---|---|
 | `fn-JobCard-InitDraft` | POST | `/jobcards` | Step 1: Create draft with vehicle data |
 | `fn-JobCard-SaveCustomer` | PUT | `/jobcards/{id}/customer` | Step 2: Add customer data to draft |
-| `fn-JobCard-SaveWork` | PUT | `/jobcards/{id}/work` | Step 3: Add work/problems → activates to RFE |
+| `fn-JobCard-SaveWork` | PUT | `/jobcards/{id}/work` | Step 3: Add work/problems to draft |
+| `fn-JobCard-PhotosHandler` | PUT/DELETE | `/jobcards/{id}/photos/{view}` | Step 4: Upload, replace, or delete photos (front, back, left, right) |
 | `fn-JobCard-List` | GET | `/jobcards` | List all with optional status filter |
-| `fn-JobCard-GetById` | GET | `/jobcards/{id}` | Get single full job card |
-| `fn-JobCard-UpdateStatus` | PUT | `/jobcards/{id}/status` | Change RFE→WIP→READY etc |
+| `fn-JobCard-GetById` | GET | `/jobcards/{id}` | Get single full job card with photos & fresh URLs |
+| `fn-JobCard-UpdateStatus` | PUT | `/jobcards/{id}/status` | Step 5: Finalize card (validates all 4 photos) & workflow stages |
 | `fn-JobCard-AddPayment` | POST | `/jobcards/{id}/payments` | Add payment anytime |
 | `fn-JobCard-GetPayments` | GET | `/jobcards/{id}/payments` | List all payments for a job card |
 
@@ -222,6 +223,10 @@ Add these to `GarageAPI` in API Gateway:
 
 /jobcards/{id}/work
   PUT    → fn-JobCard-SaveWork       [CognitoAuthorizer]
+
+/jobcards/{id}/photos/{view}
+  PUT    → fn-JobCard-PhotosHandler  [CognitoAuthorizer]
+  DELETE → fn-JobCard-PhotosHandler  [CognitoAuthorizer]
 
 /jobcards/{id}/status
   PUT    → fn-JobCard-UpdateStatus   [CognitoAuthorizer]
