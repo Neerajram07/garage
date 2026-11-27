@@ -1,0 +1,995 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "MotoCult Inventory API — proposed contract",
+    "version": "1.0.0",
+    "description": "Implementation handoff for the inventory UI. These endpoints are proposed and have not been deployed or connected to the UI, which currently uses localStorage. Serve beside the existing /jobcards API. Authentication follows the app's Authorization: Bearer <Cognito ID token> convention. Validate the configured Cognito issuer, signature, expiry, token_use and audience. Resolve workshop membership and permissions on the server; never accept workshop identity from request payloads. Scope every lookup and SKU uniqueness check to the authenticated workshop.\n\nStock rules: trim required strings and reject blank values; SKU uniqueness is case insensitive. Use fixed-precision decimal arithmetic (six decimal places for quantities, two for INR prices). Never allow negative stock. A metadata/stock edit and every allocation increment item.version. Compare expectedVersion atomically. Preserve immutable consumption records when editing stock. Record actor, old/new stock and timestamp in a server-side adjustment audit trail.\n\nAllocation must atomically validate the job card, compare version, decrement stock, append consumption, and persist the idempotency result. On failure roll back all writes. Read model, registration and job-card number from the server job-card record; reject allocation when these details are missing. Store their snapshots so later vehicle changes do not alter history. Use the same consumption records for any job-card materials view; do not maintain independent deduction flows.\n\nIdempotency: scope keys to workshop, operation and resource; retain for at least 24 hours. Identical retries return the original successful status/body before checking current version. Reusing a key with different input returns 409 IDEMPOTENCY_CONFLICT. Concurrent duplicate requests must not duplicate writes. On VERSION_CONFLICT refresh the item and ask the user to review before resubmission.\n\nCORS: allow the deployed frontend origin and Authorization, Content-Type and Idempotency-Key headers; support GET, POST, PATCH and OPTIONS. Existing GET /jobcards and GET /jobcards/{jobCardId} supply the job selector. This contract adds no deletion or consumption reversal operation."
+  },
+  "servers": [
+    {
+      "url": "https://{apiHost}/{stage}",
+      "description": "Replace with your API Gateway host and deployment stage; inventory routes are not yet implemented.",
+      "variables": {
+        "apiHost": {
+          "default": "example.execute-api.ap-south-2.amazonaws.com"
+        },
+        "stage": {
+          "default": "dev"
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/inventory": {
+      "get": {
+        "operationId": "listInventory",
+        "summary": "List inventory with essential details",
+        "description": "Stable ordering by createdAt descending, then ID. Cursor must preserve filters and ordering. Search name and SKU case insensitively.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 25
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque cursor returned as nextCursor; omit on first page."
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Inventory page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Inventory"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Item or job card not found in this workshop",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate SKU, stale version, insufficient stock, locked unit, or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error; no partial write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createInventory",
+        "summary": "Add inventory item",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "Unique client-generated key per intended operation. Retry with the same key and body after timeouts or token refresh."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateInventory"
+              },
+              "example": {
+                "name": "Engine oil 5W-30",
+                "sku": "OIL-5W30",
+                "category": "Lubricants",
+                "unit": "litres",
+                "stock": 20,
+                "price": 650,
+                "supplier": "Workshop supplier",
+                "location": "Rack A",
+                "notes": ""
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created inventory item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inventory"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Item or job card not found in this workshop",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate SKU, stale version, insufficient stock, locked unit, or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error; no partial write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/inventory/{itemId}": {
+      "parameters": [
+        {
+          "name": "itemId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getInventory",
+        "summary": "Get all item metadata and current stock",
+        "description": "Load consumption history separately from the paginated consumption endpoint.",
+        "responses": {
+          "200": {
+            "description": "Item details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inventory"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Item or job card not found in this workshop",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate SKU, stale version, insufficient stock, locked unit, or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error; no partial write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateInventory",
+        "summary": "Modify inventory details or adjust available stock",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "Unique client-generated key per intended operation. Retry with the same key and body after timeouts or token refresh."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInventory"
+              },
+              "example": {
+                "expectedVersion": 1,
+                "price": 675,
+                "location": "Rack B"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated item including incremented version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inventory"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Item or job card not found in this workshop",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate SKU, stale version, insufficient stock, locked unit, or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error; no partial write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/inventory/{itemId}/consumptions": {
+      "parameters": [
+        {
+          "name": "itemId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listInventoryConsumption",
+        "summary": "List stock consumed for each vehicle and job card",
+        "description": "Order by date descending, then ID. Return historical snapshots including vehicle model and registration.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 25
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque cursor returned as nextCursor; omit on first page."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Consumption history page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Consumption"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Item or job card not found in this workshop",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate SKU, stale version, insufficient stock, locked unit, or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error; no partial write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "allocateInventory",
+        "summary": "Allocate quantity to a job card and deduct stock atomically",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "Unique client-generated key per intended operation. Retry with the same key and body after timeouts or token refresh."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AllocateStock"
+              },
+              "example": {
+                "jobId": "existing-job-card-id",
+                "quantity": 3.5,
+                "expectedVersion": 2
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Updated stock and the consumption record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllocationResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Item or job card not found in this workshop",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate SKU, stale version, insufficient stock, locked unit, or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error; no partial write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "CreateInventory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "sku",
+          "unit",
+          "stock",
+          "price"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 30
+          },
+          "stock": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.000001
+          },
+          "price": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.01,
+            "description": "Unit price in INR"
+          },
+          "supplier": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 4000
+          }
+        }
+      },
+      "UpdateInventory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedVersion"
+        ],
+        "minProperties": 2,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 30
+          },
+          "stock": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.000001
+          },
+          "price": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.01,
+            "description": "Unit price in INR"
+          },
+          "supplier": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "description": "Partial update. stock is the absolute available balance, not an increment. Do not modify consumption history. Unit cannot change after consumption exists. Trim required text; reject whitespace-only values."
+      },
+      "Inventory": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "sku",
+          "unit",
+          "stock",
+          "price",
+          "version",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 30
+          },
+          "stock": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.000001
+          },
+          "price": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.01,
+            "description": "Unit price in INR"
+          },
+          "supplier": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Consumption": {
+        "type": "object",
+        "required": [
+          "id",
+          "jobId",
+          "number",
+          "model",
+          "registration",
+          "quantity",
+          "unit",
+          "date"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "jobId": {
+            "type": "string",
+            "description": "Existing job-card ID"
+          },
+          "number": {
+            "type": "string",
+            "description": "Job-card number snapshot"
+          },
+          "model": {
+            "type": "string",
+            "description": "Vehicle model snapshot from job card"
+          },
+          "registration": {
+            "type": "string",
+            "description": "Vehicle registration snapshot from job card"
+          },
+          "quantity": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.000001,
+            "exclusiveMinimum": true
+          },
+          "unit": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AllocateStock": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "jobId",
+          "quantity",
+          "expectedVersion"
+        ],
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "quantity": {
+            "type": "number",
+            "minimum": 0,
+            "multipleOf": 0.000001,
+            "exclusiveMinimum": true
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "AllocationResult": {
+        "type": "object",
+        "required": [
+          "item",
+          "consumption"
+        ],
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/Inventory"
+          },
+          "consumption": {
+            "$ref": "#/components/schemas/Consumption"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "VALIDATION_ERROR",
+              "UNAUTHENTICATED",
+              "FORBIDDEN",
+              "NOT_FOUND",
+              "SKU_EXISTS",
+              "VERSION_CONFLICT",
+              "INSUFFICIENT_STOCK",
+              "IDEMPOTENCY_CONFLICT",
+              "UNIT_LOCKED",
+              "INTERNAL_ERROR"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
