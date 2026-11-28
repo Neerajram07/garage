@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone, timedelta
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
+from cors_utils import handle_preflight, respond
 
 REGION = os.environ.get('AWS_REGION', os.environ.get('REGION', 'ap-south-2'))
 DYNAMODB_TABLE_NAME = os.environ.get('DYNAMODB_TABLE_NAME', 'JobCardData')
@@ -12,11 +13,6 @@ PHOTOS_BUCKET_NAME = os.environ.get('PHOTOS_BUCKET_NAME', 'motocult-jobcard-phot
 dynamodb = boto3.resource('dynamodb', region_name=REGION)
 table = dynamodb.Table(DYNAMODB_TABLE_NAME)
 s3_client = boto3.client('s3', region_name=REGION)
-
-HEADERS = {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-}
 
 STATUS_MAP = {
     'DRAFT': 'Draft',
@@ -34,16 +30,24 @@ PRESIGNED_URL_EXPIRY_SECONDS = 3600  # 1 hour
 
 
 def lambda_handler(event, context):
+    # CORS_PATCHED_V2
+    preflight = handle_preflight(event)
+    if preflight:
+        return preflight
+
     try:
-        claims = event.get('requestContext', {}).get('authorizer', {}).get('claims', {})
+        request_context = event.get('requestContext') or {}
+        authorizer = request_context.get('authorizer') or {}
+        claims = authorizer.get('claims') or {}
         workshop_id = claims.get('custom:workshop_id')
-        job_card_id = event.get('pathParameters', {}).get('id')
+        path_params = event.get('pathParameters') or {}
+        job_card_id = path_params.get('id')
 
         if not workshop_id:
-            return respond(401, {'error': 'Unauthorized: Missing workshop_id in token claims'})
+            return respond(401, {'error': 'Unauthorized: Missing workshop_id in token claims'}, event)
 
         if not job_card_id:
-            return respond(400, {'error': 'Missing id parameter'})
+            return respond(400, {'error': 'Missing id parameter'}, event)
 
         response = table.get_item(
             Key={
@@ -54,7 +58,7 @@ def lambda_handler(event, context):
 
         item = response.get('Item')
         if not item:
-            return respond(404, {'error': 'Job card not found'})
+            return respond(404, {'error': 'Job card not found'}, event)
 
         # Also fetch payments for this job card
         payments_response = table.query(
@@ -200,19 +204,11 @@ def lambda_handler(event, context):
             "missingViews": missing_views
         }
 
-        return respond(200, mapped_response)
+        return respond(200, mapped_response, event)
 
     except ClientError as e:
         print(f'DynamoDB error: {e}')
-        return respond(500, {'error': 'Failed to fetch job card'})
+        return respond(500, {'error': 'Failed to fetch job card'}, event)
     except Exception as e:
         print(f'Unexpected error: {e}')
-        return respond(500, {'error': str(e)})
-
-
-def respond(status_code, body):
-    return {
-        'statusCode': status_code,
-        'headers': HEADERS,
-        'body': json.dumps(body, default=str),
-    }
+        return respond(500, {'error': str(e)}, event)

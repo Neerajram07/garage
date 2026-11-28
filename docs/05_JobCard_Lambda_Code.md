@@ -123,32 +123,36 @@ def respond(status_code, body):
 **PUT /jobcards/{id}/customer** — Step 2: Add customer data to existing draft
 
 ```python
+import base64
 import boto3
 import os
 import json
 from datetime import datetime, timezone
-from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
+from cors_utils import handle_preflight, respond as cors_respond
 
-dynamodb = boto3.resource('dynamodb', region_name=os.environ['AWS_REGION'])
-table = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
+dynamodb = boto3.resource('dynamodb', region_name=os.environ.get('REGION', os.environ.get('AWS_REGION', 'ap-south-2')))
+table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
 
-HEADERS = {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-}
 
 def lambda_handler(event, context):
+    preflight = handle_preflight(event)
+    if preflight:
+        return preflight
+
     try:
         claims      = event['requestContext']['authorizer']['claims']
         workshop_id = claims['custom:workshop_id']
-
         job_card_id = event['pathParameters']['id']
-        body        = json.loads(event.get('body', '{}'))
-        customer    = body.get('customer', {})
+
+        raw_body = event.get('body') or '{}'
+        if event.get('isBase64Encoded'):
+            raw_body = base64.b64decode(raw_body).decode('utf-8')
+        body     = json.loads(raw_body)
+        customer = body.get('customer', {})
 
         if not customer.get('customerName') or not customer.get('mobile'):
-            return respond(400, {'error': 'customerName and mobile are required'})
+            return cors_respond(400, {'error': 'customerName and mobile are required'}, event)
 
         now = datetime.now(timezone.utc).isoformat()
 
@@ -158,65 +162,58 @@ def lambda_handler(event, context):
                 'SK': f'JOBCARD#{job_card_id}',
             },
             UpdateExpression='''SET
-                customer_name     = :cn,
-                mobile            = :mob,
-                alternate_number  = :alt,
-                customer_email    = :cem,
-                house             = :house,
-                area              = :area,
-                city              = :city,
-                #st               = :state,
-                pincode           = :pin,
-                driver_name       = :drv,
-                birth_date        = :bd,
-                customer_type     = :ct,
-                GSI2_PK           = :gsi2pk,
-                draft_step        = :ds,
-                updated_at        = :ua
+                customer_name    = :cn,
+                mobile           = :mob,
+                alternate_number = :alt,
+                customer_email   = :cem,
+                house            = :house,
+                area             = :area,
+                city             = :city,
+                #st              = :state,
+                pincode          = :pin,
+                driver_name      = :drv,
+                birth_date       = :bd,
+                customer_type    = :ct,
+                GSI2_PK          = :gsi2pk,
+                GSI2_SK          = :gsi2sk,
+                draft_step       = :ds,
+                updated_at       = :ua
             ''',
-            ExpressionAttributeNames={'#st': 'state'},  # 'state' is a reserved word
+            ExpressionAttributeNames={'#st': 'state'},
             ExpressionAttributeValues={
-                ':cn':    customer.get('customerName', ''),
-                ':mob':   customer.get('mobile', ''),
-                ':alt':   customer.get('alternateNumber', ''),
-                ':cem':   customer.get('email', ''),
-                ':house': customer.get('house', ''),
-                ':area':  customer.get('area', ''),
-                ':city':  customer.get('city', ''),
-                ':state': customer.get('state', ''),
-                ':pin':   customer.get('pincode', ''),
-                ':drv':   customer.get('driverName', ''),
-                ':bd':    customer.get('birthDate', ''),
-                ':ct':    customer.get('customerType', 'individual'),
+                ':cn':     customer.get('customerName', ''),
+                ':mob':    customer.get('mobile', ''),
+                ':alt':    customer.get('alternateNumber', ''),
+                ':cem':    customer.get('email', ''),
+                ':house':  customer.get('house', ''),
+                ':area':   customer.get('area', ''),
+                ':city':   customer.get('city', ''),
+                ':state':  customer.get('state', ''),
+                ':pin':    customer.get('pincode', ''),
+                ':drv':    customer.get('driverName', ''),
+                ':bd':     customer.get('birthDate', ''),
+                ':ct':     customer.get('customerType', 'individual'),
                 ':gsi2pk': f"MOBILE#{customer.get('mobile', '')}",
-                ':ds':    'CUSTOMER',
-                ':ua':    now,
+                ':gsi2sk': f'JOBCARD#{now}',
+                ':ds':     'CUSTOMER',
+                ':ua':     now,
             },
-            ConditionExpression='attribute_exists(PK)',  # Job card must exist
+            ConditionExpression='attribute_exists(PK)',
         )
 
-        return respond(200, {
-            'message':     'Customer details saved',
+        return cors_respond(200, {
+            'message':     'Customer saved',
             'job_card_id': job_card_id,
             'draft_step':  'CUSTOMER',
-        })
+        }, event)
 
     except ClientError as e:
         if e.response['Error']['Code'] == 'ConditionalCheckFailedException':
-            return respond(404, {'error': 'Job card not found'})
-        print(f'DynamoDB error: {e}')
-        return respond(500, {'error': 'Failed to save customer details'})
+            return cors_respond(404, {'error': 'Job card not found'}, event)
+        return cors_respond(500, {'error': str(e)}, event)
     except Exception as e:
-        print(f'Unexpected error: {e}')
-        return respond(500, {'error': 'Internal server error'})
-
-
-def respond(status_code, body):
-    return {
-        'statusCode': status_code,
-        'headers': HEADERS,
-        'body': json.dumps(body, default=str),
-    }
+        print(f'Error: {e}')
+        return cors_respond(500, {'error': str(e)}, event)
 ```
 
 ---
@@ -443,19 +440,15 @@ import json
 from datetime import datetime, timezone, timedelta
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
+from cors_utils import handle_preflight, respond
 
-REGION = os.environ.get('AWS_REGION', os.environ.get('REGION', 'ap-south-1'))
+REGION = os.environ.get('AWS_REGION', os.environ.get('REGION', 'ap-south-2'))
 DYNAMODB_TABLE_NAME = os.environ.get('DYNAMODB_TABLE_NAME', 'JobCardData')
 PHOTOS_BUCKET_NAME = os.environ.get('PHOTOS_BUCKET_NAME', 'motocult-jobcard-photos')
 
 dynamodb = boto3.resource('dynamodb', region_name=REGION)
 table = dynamodb.Table(DYNAMODB_TABLE_NAME)
 s3_client = boto3.client('s3', region_name=REGION)
-
-HEADERS = {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-}
 
 STATUS_MAP = {
     'DRAFT': 'Draft',
@@ -473,16 +466,24 @@ PRESIGNED_URL_EXPIRY_SECONDS = 3600  # 1 hour
 
 
 def lambda_handler(event, context):
+    # CORS_PATCHED_V2
+    preflight = handle_preflight(event)
+    if preflight:
+        return preflight
+
     try:
-        claims = event.get('requestContext', {}).get('authorizer', {}).get('claims', {})
+        request_context = event.get('requestContext') or {}
+        authorizer = request_context.get('authorizer') or {}
+        claims = authorizer.get('claims') or {}
         workshop_id = claims.get('custom:workshop_id')
-        job_card_id = event.get('pathParameters', {}).get('id')
+        path_params = event.get('pathParameters') or {}
+        job_card_id = path_params.get('id')
 
         if not workshop_id:
-            return respond(401, {'error': 'Unauthorized: Missing workshop_id in token claims'})
+            return respond(401, {'error': 'Unauthorized: Missing workshop_id in token claims'}, event)
 
         if not job_card_id:
-            return respond(400, {'error': 'Missing id parameter'})
+            return respond(400, {'error': 'Missing id parameter'}, event)
 
         response = table.get_item(
             Key={
@@ -493,7 +494,7 @@ def lambda_handler(event, context):
 
         item = response.get('Item')
         if not item:
-            return respond(404, {'error': 'Job card not found'})
+            return respond(404, {'error': 'Job card not found'}, event)
 
         # Also fetch payments for this job card
         payments_response = table.query(
@@ -639,23 +640,14 @@ def lambda_handler(event, context):
             "missingViews": missing_views
         }
 
-        return respond(200, mapped_response)
+        return respond(200, mapped_response, event)
 
     except ClientError as e:
         print(f'DynamoDB error: {e}')
-        return respond(500, {'error': 'Failed to fetch job card'})
+        return respond(500, {'error': 'Failed to fetch job card'}, event)
     except Exception as e:
         print(f'Unexpected error: {e}')
-        return respond(500, {'error': str(e)})
-
-
-def respond(status_code, body):
-    return {
-        'statusCode': status_code,
-        'headers': HEADERS,
-        'body': json.dumps(body, default=str),
-    }
-
+        return respond(500, {'error': str(e)}, event)
 ```
 
 ---
@@ -986,46 +978,39 @@ def respond(status_code, body):
 **PUT /jobcards/{id}/vehicle** — Save/Update vehicle details of an existing job card
 
 ```python
+import base64
 import boto3
 import os
 import json
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
+from cors_utils import handle_preflight, respond as cors_respond
 
-# Use REGION instead of AWS_REGION as requested
-dynamodb = boto3.resource('dynamodb', region_name=os.environ['REGION'])
+dynamodb = boto3.resource('dynamodb', region_name=os.environ.get('REGION', os.environ.get('AWS_REGION', 'ap-south-2')))
 table    = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
 
-HEADERS = {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-}
 
 def lambda_handler(event, context):
+    preflight = handle_preflight(event)
+    if preflight:
+        return preflight
+
     try:
         claims      = event['requestContext']['authorizer']['claims']
         workshop_id = claims['custom:workshop_id']
         job_card_id = event['pathParameters']['id']
-        body        = json.loads(event.get('body', '{}'))
-        vehicle     = body.get('vehicle', {})
+
+        raw_body = event.get('body') or '{}'
+        if event.get('isBase64Encoded'):
+            raw_body = base64.b64decode(raw_body).decode('utf-8')
+        body    = json.loads(raw_body)
+        vehicle = body.get('vehicle', {})
 
         if not vehicle.get('vehicleNumber'):
-            return respond(400, {'error': 'vehicleNumber is required'})
+            return cors_respond(400, {'error': 'vehicleNumber is required'}, event)
 
         pk_key = f'WORKSHOP#{workshop_id}'
         sk_key = f'JOBCARD#{job_card_id}'
-
-        # --- DEBUG LOGGING ---
-        print(f"DEBUG: Target PK: '{pk_key}'")
-        print(f"DEBUG: Target SK: '{sk_key}'")
-
-        # Check if the item actually exists before trying to update
-        debug_check = table.get_item(Key={'PK': pk_key, 'SK': sk_key})
-        db_item = debug_check.get('Item')
-        print(f"DEBUG: Database Item Found? {'YES' if db_item else 'NO'}")
-        if db_item:
-            print(f"DEBUG: Existing Item details: {db_item}")
-        # ---------------------
 
         now = datetime.now(timezone.utc).isoformat()
 
@@ -1042,7 +1027,7 @@ def lambda_handler(event, context):
                 engine_number    = :en,
                 company          = :co,
                 car_model        = :cm,
-                #yr               = :yr,
+                #yr              = :yr,
                 variant          = :vr,
                 inside_workshop  = :iw,
                 work_type        = :wt,
@@ -1076,27 +1061,19 @@ def lambda_handler(event, context):
             ConditionExpression='attribute_exists(PK)',
         )
 
-        return respond(200, {
+        return cors_respond(200, {
             'message':     'Vehicle details updated',
             'job_card_id': job_card_id,
-        })
+        }, event)
 
     except ClientError as e:
         if e.response['Error']['Code'] == 'ConditionalCheckFailedException':
-            return respond(404, {'error': 'Job card not found'})
+            return cors_respond(404, {'error': 'Job card not found'}, event)
         print(f'DynamoDB error: {e}')
-        return respond(500, {'error': str(e)})
+        return cors_respond(500, {'error': str(e)}, event)
     except Exception as e:
         print(f'Unexpected error: {e}')
-        return respond(500, {'error': str(e)})
-
-
-def respond(status_code, body):
-    return {
-        'statusCode': status_code,
-        'headers': HEADERS,
-        'body': json.dumps(body, default=str),
-    }
+        return cors_respond(500, {'error': str(e)}, event)
 ```
 
 ---

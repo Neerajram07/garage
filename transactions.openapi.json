@@ -1,0 +1,488 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "MotoCult Transactions API - frontend contract",
+    "version": "1.0.0",
+    "description": "API handoff extracted from src/app/features/transactions. Documents the client contract, not verified deployed backend behavior. Only expenses has concrete service calls. HTTP success status codes below are suggested conventions because HttpClient does not specify them. Payments, collections and bank-deposit have placeholder tables with date, reference, party, amount and status but no domain models or endpoint calls; no speculative routes are defined. The generic getById helper is unused and does not establish a GET /expenses/{id} endpoint.\n\nAuthentication: TransactionsApiService uses the relative /api base and sets no Authorization header. The auth interceptor only adds a Cognito token for environment.jobCardsApiBaseUrl URLs; do not assume relative /api requests receive it. Authentication, authorization and deployment routing must be agreed before backend integration.\n\nStatus calculation in the store: amountPaid <= 0 means Unpaid (including a zero invoice); otherwise amountPaid >= invoiceAmount means Paid; otherwise Partial. Strings are trimmed when the store constructs payloads. Receipt files are not uploaded: only metadata and optional browser blob URLs exist. The receipt-only store action is local. List errors of any kind fall back to mock expenses. Create/update errors are suppressed, while deletion failure restores the previous list."
+  },
+  "servers": [
+    {
+      "url": "/api",
+      "description": "Same-origin base hardcoded in TransactionsApiService."
+    }
+  ],
+  "tags": [
+    {
+      "name": "Expenses",
+      "description": "Concrete expense service operations."
+    }
+  ],
+  "x-source-files": [
+    "src/app/features/transactions/shared/services/transactions-api.service.ts",
+    "src/app/features/transactions/shared/models/transaction.models.ts",
+    "src/app/features/transactions/expenses/expense.service.ts",
+    "src/app/features/transactions/expenses/expense.models.ts",
+    "src/app/features/transactions/expenses/expense.store.ts",
+    "src/app/features/transactions/expenses/expense-form-dialog/expense-form-dialog.component.ts"
+  ],
+  "x-feature-coverage": {
+    "expenses": "List, create, update and delete service methods exist.",
+    "payments": "Placeholder UI; no API contract implemented.",
+    "collections": "Placeholder UI; no API contract implemented.",
+    "bank-deposit": "Placeholder UI; no API contract implemented."
+  },
+  "paths": {
+    "/expenses": {
+      "get": {
+        "tags": [
+          "Expenses"
+        ],
+        "operationId": "listExpenses",
+        "summary": "List expenses",
+        "responses": {
+          "200": {
+            "description": "Expected response envelope; success status is a handoff convention, not verified against a backend.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpenseListResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Non-success HTTP response. No error body contract is defined by the frontend."
+          }
+        },
+        "parameters": [
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional parameter exposed by TransactionListQuery; backend semantics are not defined."
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Paid",
+                "Partial",
+                "Unpaid",
+                "All"
+              ]
+            },
+            "description": "Optional parameter exposed by TransactionListQuery; backend semantics are not defined."
+          },
+          {
+            "name": "dateFrom",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Date objects are serialized with toISOString(); string values pass through unchanged."
+          },
+          {
+            "name": "dateTo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Date objects are serialized with toISOString(); string values pass through unchanged."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Optional parameter exposed by TransactionListQuery; backend semantics are not defined."
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Optional parameter exposed by TransactionListQuery; backend semantics are not defined."
+          },
+          {
+            "name": "sortBy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional parameter exposed by TransactionListQuery; backend semantics are not defined."
+          },
+          {
+            "name": "sortDirection",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            },
+            "description": "Optional parameter exposed by TransactionListQuery; backend semantics are not defined."
+          }
+        ],
+        "description": "The active store calls this endpoint without query parameters and filters and calculates totals locally. Empty strings, null and undefined are omitted by the HTTP helper; All is sent literally if supplied. Mock metadata uses page 0, but backend paging defaults and limits are unspecified. Return the complete list for the current UI: it does not follow pagination. expenseType and vendor are local filters, not declared API parameters."
+      },
+      "post": {
+        "tags": [
+          "Expenses"
+        ],
+        "operationId": "createExpense",
+        "summary": "Create an expense",
+        "responses": {
+          "200": {
+            "description": "Expected response envelope; success status is a handoff convention, not verified against a backend.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpenseResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Non-success HTTP response. No error body contract is defined by the frontend."
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Expense"
+              },
+              "example": {
+                "id": "EXP-1008",
+                "expenseType": "Fuel",
+                "vendor": "City Fuel Station",
+                "jobcard": "Workshop",
+                "voucherNumber": "VCH-2026-019",
+                "billNumber": "FUEL-5513",
+                "billDate": "2026-11-29",
+                "invoiceAmount": 7400,
+                "amountPaid": 3000,
+                "payableAmount": 4400,
+                "status": "Partial",
+                "remarks": "Fuel for workshop vehicles.",
+                "createdAt": "2026-11-29T04:30:00.000Z",
+                "updatedAt": "2026-11-29T04:30:00.000Z"
+              }
+            }
+          }
+        },
+        "description": "The frontend sends a full Expense, including client-generated id, derived balance/status and timestamps. This is the current wire shape, not a reduced form-value DTO. The store ignores the response body and suppresses errors. Backend validation and authoritative IDs/timestamps require coordination with the frontend."
+      }
+    },
+    "/expenses/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "example": "EXP-1008"
+        }
+      ],
+      "put": {
+        "tags": [
+          "Expenses"
+        ],
+        "operationId": "updateExpense",
+        "summary": "Update an expense",
+        "responses": {
+          "200": {
+            "description": "Expected response envelope; success status is a handoff convention, not verified against a backend.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpenseResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Non-success HTTP response. No error body contract is defined by the frontend."
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Expense"
+              },
+              "example": {
+                "id": "EXP-1008",
+                "expenseType": "Fuel",
+                "vendor": "City Fuel Station",
+                "jobcard": "Workshop",
+                "voucherNumber": "VCH-2026-019",
+                "billNumber": "FUEL-5513",
+                "billDate": "2026-11-29",
+                "invoiceAmount": 7400,
+                "amountPaid": 3000,
+                "payableAmount": 4400,
+                "status": "Partial",
+                "remarks": "Fuel for workshop vehicles.",
+                "createdAt": "2026-11-29T04:30:00.000Z",
+                "updatedAt": "2026-11-29T04:30:00.000Z"
+              }
+            }
+          }
+        },
+        "description": "The frontend sends a full Expense, including client-generated id, derived balance/status and timestamps. This is the current wire shape, not a reduced form-value DTO. The store ignores the response body and suppresses errors. Backend validation and authoritative IDs/timestamps require coordination with the frontend."
+      },
+      "delete": {
+        "tags": [
+          "Expenses"
+        ],
+        "operationId": "deleteExpense",
+        "summary": "Delete an expense",
+        "responses": {
+          "200": {
+            "description": "Expected response envelope; success status is a handoff convention, not verified against a backend.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteExpenseResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Non-success HTTP response. No error body contract is defined by the frontend."
+          }
+        },
+        "description": "The client declares TransactionApiResponse<void> and does not consume the body. A JSON message-only envelope or an empty successful response is compatible. The store rolls back its optimistic deletion on HTTP failure."
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "TransactionStatus": {
+        "type": "string",
+        "enum": [
+          "Paid",
+          "Partial",
+          "Unpaid"
+        ]
+      },
+      "TransactionApiMeta": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "number"
+          },
+          "pageSize": {
+            "type": "number"
+          },
+          "total": {
+            "type": "number"
+          }
+        }
+      },
+      "ExpenseReceipt": {
+        "type": "object",
+        "required": [
+          "name",
+          "type",
+          "size"
+        ],
+        "description": "Metadata only; no binary upload or durable download endpoint exists. MIME and size restrictions reflect the form picker.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "application/pdf",
+              "image/jpeg",
+              "image/png",
+              "image/webp"
+            ]
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5242880,
+            "description": "File size in bytes; at most 5 MiB."
+          },
+          "previewUrl": {
+            "type": "string",
+            "description": "Optional temporary browser blob URL for image previews. Not a durable server receipt URL."
+          }
+        }
+      },
+      "Expense": {
+        "type": "object",
+        "required": [
+          "id",
+          "vendor",
+          "jobcard",
+          "voucherNumber",
+          "billNumber",
+          "remarks",
+          "expenseType",
+          "billDate",
+          "invoiceAmount",
+          "amountPaid",
+          "payableAmount",
+          "status",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "vendor": {
+            "type": "string"
+          },
+          "jobcard": {
+            "type": "string"
+          },
+          "voucherNumber": {
+            "type": "string"
+          },
+          "billNumber": {
+            "type": "string"
+          },
+          "remarks": {
+            "type": "string"
+          },
+          "expenseType": {
+            "type": "string",
+            "enum": [
+              "Salary",
+              "Rent",
+              "Fuel",
+              "Electricity",
+              "Consumables",
+              "Washing",
+              "Tax",
+              "Miscellaneous"
+            ]
+          },
+          "billDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "invoiceAmount": {
+            "type": "number",
+            "minimum": 0,
+            "description": "INR amount. UI accepts zero; no decimal precision limit is enforced."
+          },
+          "amountPaid": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Must not exceed invoiceAmount (form validation)."
+          },
+          "payableAmount": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Client computes max(invoiceAmount - amountPaid, 0)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/TransactionStatus"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/ExpenseReceipt"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "example": {
+          "id": "EXP-1008",
+          "expenseType": "Fuel",
+          "vendor": "City Fuel Station",
+          "jobcard": "Workshop",
+          "voucherNumber": "VCH-2026-019",
+          "billNumber": "FUEL-5513",
+          "billDate": "2026-11-29",
+          "invoiceAmount": 7400,
+          "amountPaid": 3000,
+          "payableAmount": 4400,
+          "status": "Partial",
+          "remarks": "Fuel for workshop vehicles.",
+          "createdAt": "2026-11-29T04:30:00.000Z",
+          "updatedAt": "2026-11-29T04:30:00.000Z"
+        }
+      },
+      "ExpenseResponse": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/Expense"
+          },
+          "message": {
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/TransactionApiMeta"
+          }
+        }
+      },
+      "ExpenseListResponse": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Expense"
+            }
+          },
+          "message": {
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/TransactionApiMeta"
+          }
+        }
+      },
+      "DeleteExpenseResponse": {
+        "type": "object",
+        "description": "void data has no JSON representation and may be omitted; the client ignores this body.",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/TransactionApiMeta"
+          }
+        }
+      }
+    }
+  }
+}

@@ -78,7 +78,13 @@ Using a dedicated `InventoryData` table keeps inventory items, SKU uniqueness lo
    - `INVENTORY_TABLE_NAME`: `InventoryData`
    - `JOBCARD_TABLE_NAME`: `JobCardData`
    - `AWS_REGION`: `ap-south-2`
-5. Paste the code from [`backend/lambdas/fn-InventoryHandler/lambda_function.py`](file:///d:/G/garage/backend/lambdas/fn-InventoryHandler/lambda_function.py) and click **Deploy**.
+5. **Layers:** Attach **`garage-cors-utils`** (Version `3`, ARN `arn:aws:lambda:ap-south-2:806100285759:layer:garage-cors-utils:3`) so `cors_utils` handles dynamic origin CORS (`http://localhost:4200` and CloudFront) alongside `Idempotency-Key`.
+6. Paste the code from [`backend/lambdas/fn-InventoryHandler/lambda_function.py`](file:///d:/G/garage/backend/lambdas/fn-InventoryHandler/lambda_function.py) and click **Deploy**.
+
+> **Important API Gateway Notes:**
+> - Turn **ON** **Lambda Proxy integration** on all `GET`, `POST`, `PATCH`, and `OPTIONS` methods (with **Authorization = `NONE`** on `OPTIONS`, and `CognitoAuthorizer` on `GET`/`POST`/`PATCH`).
+> - Pointing `OPTIONS` to `fn-InventoryHandler` (Lambda Proxy) lets `handle_preflight(event)` return `200 OK` with `Access-Control-Allow-Credentials: true` and `Idempotency-Key` in `Access-Control-Allow-Headers`.
+> - `fn-InventoryHandler` automatically decodes `isBase64Encoded` JSON bodies if `*/*` is enabled in API Gateway Binary Media Types.
 
 ---
 

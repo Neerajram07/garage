@@ -8,6 +8,28 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 import boto3
+from cors_utils import handle_preflight as _cors_preflight, respond as _cors_respond
+
+
+def with_idempotency_cors(resp):
+    headers = resp.setdefault('headers', {})
+    allow_headers = headers.get('Access-Control-Allow-Headers', '')
+    if 'Idempotency-Key' not in allow_headers:
+        headers['Access-Control-Allow-Headers'] = (
+            f'{allow_headers},Idempotency-Key'
+            if allow_headers
+            else 'Content-Type,Authorization,Idempotency-Key'
+        )
+    return resp
+
+
+def handle_preflight(event):
+    resp = _cors_preflight(event)
+    return with_idempotency_cors(resp) if resp else None
+
+
+def respond(status_code, body, event):
+    return with_idempotency_cors(_cors_respond(status_code, body, event))
 
 REGION = os.environ.get('AWS_REGION', os.environ.get('REGION', 'ap-south-2'))
 INVENTORY_TABLE_NAME = os.environ.get('INVENTORY_TABLE_NAME', 'InventoryData')
@@ -22,18 +44,12 @@ QTY_QUANT = Decimal('0.000001')
 PRICE_QUANT = Decimal('0.01')
 IDEMPOTENCY_TTL_SECONDS = 86400  # 24 hours
 
-HEADERS = {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'OPTIONS,GET,POST,PATCH',
-    'Access-Control-Allow-Headers': 'Content-Type,Authorization,Idempotency-Key,X-Amz-Date,X-Api-Key,X-Amz-Security-Token'
-}
-
 
 def lambda_handler(event, context):
-    http_method = (event.get('httpMethod') or '').upper()
-    if http_method == 'OPTIONS':
-        return respond(200, {})
+    # CORS_PATCHED_V2
+    preflight = handle_preflight(event)
+    if preflight:
+        return preflight
 
     try:
         claims = event.get('requestContext', {}).get('authorizer', {}).get('claims', {})
@@ -41,8 +57,9 @@ def lambda_handler(event, context):
         user_sub = claims.get('sub') or ''
 
         if not workshop_id:
-            return error_response(401, 'UNAUTHENTICATED', 'Authentication required: missing workshop identity.')
+            return error_response(401, 'UNAUTHENTICATED', 'Authentication required: missing workshop identity.', event)
 
+        http_method = (event.get('httpMethod') or '').upper()
         resource = event.get('resource') or ''
         path_params = event.get('pathParameters') or {}
         item_id = path_params.get('itemId')
@@ -52,34 +69,34 @@ def lambda_handler(event, context):
                 return handle_list_inventory(workshop_id, event)
             if http_method == 'POST':
                 return handle_create_inventory(workshop_id, user_sub, event)
-            return error_response(405, 'VALIDATION_ERROR', f'Method {http_method} not allowed on /inventory.')
+            return error_response(405, 'VALIDATION_ERROR', f'Method {http_method} not allowed on /inventory.', event)
 
         if resource == '/inventory/{itemId}':
             if not item_id or not item_id.strip():
-                return error_response(400, 'VALIDATION_ERROR', 'itemId is required.')
+                return error_response(400, 'VALIDATION_ERROR', 'itemId is required.', event)
             if http_method == 'GET':
-                return handle_get_inventory(workshop_id, item_id.strip())
+                return handle_get_inventory(workshop_id, item_id.strip(), event)
             if http_method == 'PATCH':
                 return handle_update_inventory(workshop_id, user_sub, item_id.strip(), event)
-            return error_response(405, 'VALIDATION_ERROR', f'Method {http_method} not allowed on /inventory/{{itemId}}.')
+            return error_response(405, 'VALIDATION_ERROR', f'Method {http_method} not allowed on /inventory/{{itemId}}.', event)
 
         if resource == '/inventory/{itemId}/consumptions':
             if not item_id or not item_id.strip():
-                return error_response(400, 'VALIDATION_ERROR', 'itemId is required.')
+                return error_response(400, 'VALIDATION_ERROR', 'itemId is required.', event)
             if http_method == 'GET':
                 return handle_list_consumptions(workshop_id, item_id.strip(), event)
             if http_method == 'POST':
                 return handle_allocate_inventory(workshop_id, user_sub, item_id.strip(), event)
-            return error_response(405, 'VALIDATION_ERROR', f'Method {http_method} not allowed on /inventory/{{itemId}}/consumptions.')
+            return error_response(405, 'VALIDATION_ERROR', f'Method {http_method} not allowed on /inventory/{{itemId}}/consumptions.', event)
 
-        return error_response(404, 'NOT_FOUND', 'Route not found.')
+        return error_response(404, 'NOT_FOUND', 'Route not found.', event)
 
     except ClientError as e:
         print(f'DynamoDB ClientError: {e}')
-        return error_response(500, 'INTERNAL_ERROR', 'Database operation failed.')
+        return error_response(500, 'INTERNAL_ERROR', 'Database operation failed.', event)
     except Exception as e:
         print(f'Unexpected error: {e}')
-        return error_response(500, 'INTERNAL_ERROR', 'Unexpected server error.')
+        return error_response(500, 'INTERNAL_ERROR', 'Unexpected server error.', event)
 
 
 # ---------------------------------------------------------------------------
@@ -93,9 +110,9 @@ def handle_list_inventory(workshop_id, event):
         try:
             limit = int(raw_limit)
             if limit < 1 or limit > 100:
-                return error_response(400, 'VALIDATION_ERROR', 'limit must be between 1 and 100.')
+                return error_response(400, 'VALIDATION_ERROR', 'limit must be between 1 and 100.', event)
         except ValueError:
-            return error_response(400, 'VALIDATION_ERROR', 'limit must be an integer.')
+            return error_response(400, 'VALIDATION_ERROR', 'limit must be an integer.', event)
     else:
         limit = 25
 
@@ -106,9 +123,8 @@ def handle_list_inventory(workshop_id, event):
     if raw_cursor:
         cursor_data = decode_cursor(raw_cursor)
         if not cursor_data or cursor_data.get('search', '') != search:
-            return error_response(400, 'VALIDATION_ERROR', 'Invalid or mismatched pagination cursor.')
+            return error_response(400, 'VALIDATION_ERROR', 'Invalid or mismatched pagination cursor.', event)
 
-    # Fetch all inventory items for the workshop and sort stably by (createdAt desc, id desc)
     items = []
     last_evaluated_key = None
     while True:
@@ -154,7 +170,7 @@ def handle_list_inventory(workshop_id, event):
     return respond(200, {
         'items': [format_inventory(it) for it in page_items],
         'nextCursor': next_cursor
-    })
+    }, event)
 
 
 # ---------------------------------------------------------------------------
@@ -172,43 +188,41 @@ def handle_create_inventory(workshop_id, user_sub, event):
     allowed_fields = {'name', 'sku', 'category', 'unit', 'stock', 'price', 'supplier', 'location', 'notes'}
     extra_fields = set(body.keys()) - allowed_fields
     if extra_fields:
-        return error_response(400, 'VALIDATION_ERROR', f'Unexpected fields: {sorted(extra_fields)}')
+        return error_response(400, 'VALIDATION_ERROR', f'Unexpected fields: {sorted(extra_fields)}', event)
 
     req_hash = compute_request_hash(body)
     idem_sk = f'IDEMPOTENCY#CREATE#INVENTORY#{idem_key}'
 
-    # Check idempotency before mutation
-    cached_resp = check_idempotency(workshop_id, idem_sk, req_hash)
+    cached_resp = check_idempotency(workshop_id, idem_sk, req_hash, event)
     if cached_resp is not None:
         return cached_resp
 
-    # Validate required & optional fields
-    name, err = validate_required_str(body, 'name', 200)
+    name, err = validate_required_str(body, 'name', 200, event)
     if err:
         return err
-    sku, err = validate_required_str(body, 'sku', 100)
+    sku, err = validate_required_str(body, 'sku', 100, event)
     if err:
         return err
-    unit, err = validate_required_str(body, 'unit', 30)
+    unit, err = validate_required_str(body, 'unit', 30, event)
     if err:
         return err
-    stock, err = validate_decimal(body.get('stock'), 'stock', QTY_QUANT, allow_zero=True)
+    stock, err = validate_decimal(body.get('stock'), 'stock', QTY_QUANT, event, allow_zero=True)
     if err:
         return err
-    price, err = validate_decimal(body.get('price'), 'price', PRICE_QUANT, allow_zero=True)
+    price, err = validate_decimal(body.get('price'), 'price', PRICE_QUANT, event, allow_zero=True)
     if err:
         return err
 
-    category, err = validate_optional_str(body, 'category', 100)
+    category, err = validate_optional_str(body, 'category', 100, event)
     if err:
         return err
-    supplier, err = validate_optional_str(body, 'supplier', 200)
+    supplier, err = validate_optional_str(body, 'supplier', 200, event)
     if err:
         return err
-    location, err = validate_optional_str(body, 'location', 200)
+    location, err = validate_optional_str(body, 'location', 200, event)
     if err:
         return err
-    notes, err = validate_optional_str(body, 'notes', 4000)
+    notes, err = validate_optional_str(body, 'notes', 4000, event)
     if err:
         return err
 
@@ -281,29 +295,29 @@ def handle_create_inventory(workshop_id, user_sub, event):
         if e.response['Error']['Code'] == 'TransactionCanceledException':
             reasons = e.response.get('CancellationReasons', [])
             if len(reasons) > 2 and reasons[2].get('Code') == 'ConditionalCheckFailed':
-                cached_resp = check_idempotency(workshop_id, idem_sk, req_hash)
+                cached_resp = check_idempotency(workshop_id, idem_sk, req_hash, event)
                 if cached_resp is not None:
                     return cached_resp
-                return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key conflict.')
+                return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key conflict.', event)
             if len(reasons) > 1 and reasons[1].get('Code') == 'ConditionalCheckFailed':
-                return error_response(409, 'SKU_EXISTS', f"An item with SKU '{sku}' already exists in this workshop.")
+                return error_response(409, 'SKU_EXISTS', f"An item with SKU '{sku}' already exists in this workshop.", event)
         raise
 
-    return respond(201, response_payload)
+    return respond(201, response_payload, event)
 
 
 # ---------------------------------------------------------------------------
 # 3. GET /inventory/{itemId} — Get Item Metadata & Stock
 # ---------------------------------------------------------------------------
-def handle_get_inventory(workshop_id, item_id):
+def handle_get_inventory(workshop_id, item_id, event):
     resp = inventory_table.get_item(
         Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'INVENTORY#{item_id}'}
     )
     item = resp.get('Item')
     if not item:
-        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.')
+        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.', event)
 
-    return respond(200, format_inventory(item))
+    return respond(200, format_inventory(item), event)
 
 
 # ---------------------------------------------------------------------------
@@ -321,39 +335,36 @@ def handle_update_inventory(workshop_id, user_sub, item_id, event):
     allowed_fields = {'expectedVersion', 'name', 'sku', 'category', 'unit', 'stock', 'price', 'supplier', 'location', 'notes'}
     extra_fields = set(body.keys()) - allowed_fields
     if extra_fields:
-        return error_response(400, 'VALIDATION_ERROR', f'Unexpected fields: {sorted(extra_fields)}')
+        return error_response(400, 'VALIDATION_ERROR', f'Unexpected fields: {sorted(extra_fields)}', event)
 
     if 'expectedVersion' not in body or not isinstance(body['expectedVersion'], int) or isinstance(body['expectedVersion'], bool) or body['expectedVersion'] < 1:
-        return error_response(400, 'VALIDATION_ERROR', 'expectedVersion must be a positive integer.')
+        return error_response(400, 'VALIDATION_ERROR', 'expectedVersion must be a positive integer.', event)
 
     if len(body.keys()) < 2:
-        return error_response(400, 'VALIDATION_ERROR', 'At least one field to update must be provided alongside expectedVersion.')
+        return error_response(400, 'VALIDATION_ERROR', 'At least one field to update must be provided alongside expectedVersion.', event)
 
     req_hash = compute_request_hash(body)
     idem_sk = f'IDEMPOTENCY#UPDATE#{item_id}#{idem_key}'
 
-    # Idempotency check BEFORE current version check (per OpenAPI spec)
-    cached_resp = check_idempotency(workshop_id, idem_sk, req_hash)
+    cached_resp = check_idempotency(workshop_id, idem_sk, req_hash, event)
     if cached_resp is not None:
         return cached_resp
 
     expected_version = body['expectedVersion']
 
-    # Fetch current item
     current = inventory_table.get_item(
         Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'INVENTORY#{item_id}'}
     ).get('Item')
 
     if not current:
-        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.')
+        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.', event)
 
     if int(current.get('version', 0)) != expected_version:
-        return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.')
+        return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.', event)
 
-    # Validate updated fields
     updates = {}
     if 'name' in body:
-        name, err = validate_required_str(body, 'name', 200)
+        name, err = validate_required_str(body, 'name', 200, event)
         if err:
             return err
         updates['name'] = name
@@ -363,7 +374,7 @@ def handle_update_inventory(workshop_id, user_sub, item_id, event):
     old_sku_lower = current.get('sku_lower', '')
     new_sku_lower = old_sku_lower
     if 'sku' in body:
-        sku, err = validate_required_str(body, 'sku', 100)
+        sku, err = validate_required_str(body, 'sku', 100, event)
         if err:
             return err
         updates['sku'] = sku
@@ -372,32 +383,32 @@ def handle_update_inventory(workshop_id, user_sub, item_id, event):
         sku_changed = (new_sku_lower != old_sku_lower)
 
     if 'unit' in body:
-        unit, err = validate_required_str(body, 'unit', 30)
+        unit, err = validate_required_str(body, 'unit', 30, event)
         if err:
             return err
         if unit != current.get('unit') and current.get('has_consumptions', False):
-            return error_response(409, 'UNIT_LOCKED', 'Unit cannot be changed after consumption records exist.')
+            return error_response(409, 'UNIT_LOCKED', 'Unit cannot be changed after consumption records exist.', event)
         updates['unit'] = unit
 
     stock_changed = False
     old_stock = Decimal(str(current.get('stock', 0))).quantize(QTY_QUANT, rounding=ROUND_HALF_UP)
     new_stock = old_stock
     if 'stock' in body:
-        new_stock, err = validate_decimal(body.get('stock'), 'stock', QTY_QUANT, allow_zero=True)
+        new_stock, err = validate_decimal(body.get('stock'), 'stock', QTY_QUANT, event, allow_zero=True)
         if err:
             return err
         updates['stock'] = new_stock
         stock_changed = (new_stock != old_stock)
 
     if 'price' in body:
-        price, err = validate_decimal(body.get('price'), 'price', PRICE_QUANT, allow_zero=True)
+        price, err = validate_decimal(body.get('price'), 'price', PRICE_QUANT, event, allow_zero=True)
         if err:
             return err
         updates['price'] = price
 
     for opt_field, max_len in [('category', 100), ('supplier', 200), ('location', 200), ('notes', 4000)]:
         if opt_field in body:
-            val, err = validate_optional_str(body, opt_field, max_len)
+            val, err = validate_optional_str(body, opt_field, max_len, event)
             if err:
                 return err
             updates[opt_field] = val
@@ -407,13 +418,11 @@ def handle_update_inventory(workshop_id, user_sub, item_id, event):
     updates['version'] = new_version
     updates['updatedAt'] = now
 
-    # Build updated snapshot for response
     updated_item = dict(current)
     updated_item.update(updates)
     response_payload = format_inventory(updated_item)
     idem_record = build_idempotency_record(workshop_id, idem_sk, req_hash, 200, response_payload)
 
-    # Build DynamoDB transaction
     set_clauses = []
     expr_names = {}
     expr_values = {':expected_ver': expected_version}
@@ -493,17 +502,17 @@ def handle_update_inventory(workshop_id, user_sub, item_id, event):
         if e.response['Error']['Code'] == 'TransactionCanceledException':
             reasons = e.response.get('CancellationReasons', [])
             if len(reasons) > 1 and reasons[1].get('Code') == 'ConditionalCheckFailed':
-                cached_resp = check_idempotency(workshop_id, idem_sk, req_hash)
+                cached_resp = check_idempotency(workshop_id, idem_sk, req_hash, event)
                 if cached_resp is not None:
                     return cached_resp
-                return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key conflict.')
+                return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key conflict.', event)
             if sku_guard_idx is not None and len(reasons) > sku_guard_idx and reasons[sku_guard_idx].get('Code') == 'ConditionalCheckFailed':
-                return error_response(409, 'SKU_EXISTS', f"An item with SKU '{updates['sku']}' already exists in this workshop.")
+                return error_response(409, 'SKU_EXISTS', f"An item with SKU '{updates['sku']}' already exists in this workshop.", event)
             if reasons and reasons[0].get('Code') == 'ConditionalCheckFailed':
-                return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.')
+                return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.', event)
         raise
 
-    return respond(200, response_payload)
+    return respond(200, response_payload, event)
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +523,7 @@ def handle_list_consumptions(workshop_id, item_id, event):
         Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'INVENTORY#{item_id}'}
     ).get('Item')
     if not item:
-        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.')
+        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.', event)
 
     query_params = event.get('queryStringParameters') or {}
     raw_limit = query_params.get('limit')
@@ -522,9 +531,9 @@ def handle_list_consumptions(workshop_id, item_id, event):
         try:
             limit = int(raw_limit)
             if limit < 1 or limit > 100:
-                return error_response(400, 'VALIDATION_ERROR', 'limit must be between 1 and 100.')
+                return error_response(400, 'VALIDATION_ERROR', 'limit must be between 1 and 100.', event)
         except ValueError:
-            return error_response(400, 'VALIDATION_ERROR', 'limit must be an integer.')
+            return error_response(400, 'VALIDATION_ERROR', 'limit must be an integer.', event)
     else:
         limit = 25
 
@@ -533,11 +542,11 @@ def handle_list_consumptions(workshop_id, item_id, event):
     if raw_cursor:
         exclusive_start_key = decode_cursor(raw_cursor)
         if not exclusive_start_key or exclusive_start_key.get('PK') != f'INVENTORY#{item_id}':
-            return error_response(400, 'VALIDATION_ERROR', 'Invalid pagination cursor.')
+            return error_response(400, 'VALIDATION_ERROR', 'Invalid pagination cursor.', event)
 
     kwargs = {
         'KeyConditionExpression': Key('PK').eq(f'INVENTORY#{item_id}') & Key('SK').begins_with('CONSUMPTION#'),
-        'ScanIndexForward': False,  # Descending by date, then ID
+        'ScanIndexForward': False,
         'Limit': limit
     }
     if exclusive_start_key:
@@ -551,7 +560,7 @@ def handle_list_consumptions(workshop_id, item_id, event):
     return respond(200, {
         'items': [format_consumption(r) for r in rows],
         'nextCursor': next_cursor
-    })
+    }, event)
 
 
 # ---------------------------------------------------------------------------
@@ -569,41 +578,38 @@ def handle_allocate_inventory(workshop_id, user_sub, item_id, event):
     allowed_fields = {'jobId', 'quantity', 'expectedVersion'}
     extra_fields = set(body.keys()) - allowed_fields
     if extra_fields:
-        return error_response(400, 'VALIDATION_ERROR', f'Unexpected fields: {sorted(extra_fields)}')
+        return error_response(400, 'VALIDATION_ERROR', f'Unexpected fields: {sorted(extra_fields)}', event)
 
-    job_id, err = validate_required_str(body, 'jobId', 128)
+    job_id, err = validate_required_str(body, 'jobId', 128, event)
     if err:
         return err
-    quantity, err = validate_decimal(body.get('quantity'), 'quantity', QTY_QUANT, allow_zero=False)
+    quantity, err = validate_decimal(body.get('quantity'), 'quantity', QTY_QUANT, event, allow_zero=False)
     if err:
         return err
 
     if 'expectedVersion' not in body or not isinstance(body['expectedVersion'], int) or isinstance(body['expectedVersion'], bool) or body['expectedVersion'] < 1:
-        return error_response(400, 'VALIDATION_ERROR', 'expectedVersion must be a positive integer.')
+        return error_response(400, 'VALIDATION_ERROR', 'expectedVersion must be a positive integer.', event)
 
     req_hash = compute_request_hash(body)
     idem_sk = f'IDEMPOTENCY#ALLOCATE#{item_id}#{idem_key}'
 
-    # Idempotency check BEFORE current version check
-    cached_resp = check_idempotency(workshop_id, idem_sk, req_hash)
+    cached_resp = check_idempotency(workshop_id, idem_sk, req_hash, event)
     if cached_resp is not None:
         return cached_resp
 
     expected_version = body['expectedVersion']
 
-    # 1. Validate inventory item
     current_item = inventory_table.get_item(
         Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'INVENTORY#{item_id}'}
     ).get('Item')
     if not current_item:
-        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.')
+        return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.', event)
 
-    # 2. Validate job card in JobCardData and read snapshot fields
     job_card = jobcard_table.get_item(
         Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'JOBCARD#{job_id}'}
     ).get('Item')
     if not job_card:
-        return error_response(404, 'NOT_FOUND', 'Job card not found in this workshop.')
+        return error_response(404, 'NOT_FOUND', 'Job card not found in this workshop.', event)
 
     jc_number = (job_card.get('job_card_no') or '').strip()
     jc_model = (job_card.get('car_model') or '').strip()
@@ -613,16 +619,16 @@ def handle_allocate_inventory(workshop_id, user_sub, item_id, event):
         return error_response(
             400,
             'VALIDATION_ERROR',
-            'Job card is missing required vehicle model, registration number, or job-card number.'
+            'Job card is missing required vehicle model, registration number, or job-card number.',
+            event
         )
 
-    # Pre-check version & stock for fast, clear error messages (still enforced atomically below)
     if int(current_item.get('version', 0)) != expected_version:
-        return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.')
+        return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.', event)
 
     current_stock = Decimal(str(current_item.get('stock', 0))).quantize(QTY_QUANT, rounding=ROUND_HALF_UP)
     if current_stock < quantity:
-        return error_response(409, 'INSUFFICIENT_STOCK', f'Insufficient stock. Available: {current_stock}, requested: {quantity}.')
+        return error_response(409, 'INSUFFICIENT_STOCK', f'Insufficient stock. Available: {current_stock}, requested: {quantity}.', event)
 
     now = datetime.now(timezone.utc).isoformat()
     consumption_id = f'CONS-{uuid.uuid4().hex[:12].upper()}'
@@ -697,22 +703,22 @@ def handle_allocate_inventory(workshop_id, user_sub, item_id, event):
         if e.response['Error']['Code'] == 'TransactionCanceledException':
             reasons = e.response.get('CancellationReasons', [])
             if len(reasons) > 2 and reasons[2].get('Code') == 'ConditionalCheckFailed':
-                cached_resp = check_idempotency(workshop_id, idem_sk, req_hash)
+                cached_resp = check_idempotency(workshop_id, idem_sk, req_hash, event)
                 if cached_resp is not None:
                     return cached_resp
-                return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key conflict.')
+                return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key conflict.', event)
             if reasons and reasons[0].get('Code') == 'ConditionalCheckFailed':
                 latest = inventory_table.get_item(
                     Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': f'INVENTORY#{item_id}'}
                 ).get('Item')
                 if not latest:
-                    return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.')
+                    return error_response(404, 'NOT_FOUND', 'Inventory item not found in this workshop.', event)
                 if int(latest.get('version', 0)) != expected_version:
-                    return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.')
-                return error_response(409, 'INSUFFICIENT_STOCK', 'Insufficient stock available.')
+                    return error_response(409, 'VERSION_CONFLICT', 'Item was modified by another request. Refresh and review before retrying.', event)
+                return error_response(409, 'INSUFFICIENT_STOCK', 'Insufficient stock available.', event)
         raise
 
-    return respond(201, response_payload)
+    return respond(201, response_payload, event)
 
 
 # ---------------------------------------------------------------------------
@@ -726,66 +732,71 @@ def get_idempotency_key(event):
             key = (v or '').strip()
             break
     if not key or len(key) > 128:
-        return None, error_response(400, 'VALIDATION_ERROR', 'Idempotency-Key header is required (1-128 chars).')
+        return None, error_response(400, 'VALIDATION_ERROR', 'Idempotency-Key header is required (1-128 chars).', event)
     return key, None
 
 
 def parse_json_body(event):
     raw = event.get('body')
     if not raw:
-        return None, error_response(400, 'VALIDATION_ERROR', 'Request body is required.')
+        return None, error_response(400, 'VALIDATION_ERROR', 'Request body is required.', event)
+    if event.get('isBase64Encoded'):
+        try:
+            raw = base64.b64decode(raw).decode('utf-8')
+        except Exception:
+            return None, error_response(400, 'VALIDATION_ERROR', 'Invalid base64 request body.', event)
     try:
         data = json.loads(raw, parse_float=Decimal)
         if not isinstance(data, dict):
-            return None, error_response(400, 'VALIDATION_ERROR', 'Request body must be a JSON object.')
+            return None, error_response(400, 'VALIDATION_ERROR', 'Request body must be a JSON object.', event)
         return data, None
     except Exception:
-        return None, error_response(400, 'VALIDATION_ERROR', 'Invalid JSON body.')
+        return None, error_response(400, 'VALIDATION_ERROR', 'Invalid JSON body.', event)
 
 
-def validate_required_str(body, field, max_len):
+def validate_required_str(body, field, max_len, event):
     val = body.get(field)
     if not isinstance(val, str):
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a string.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a string.', event)
     trimmed = val.strip()
     if not trimmed:
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} cannot be blank.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} cannot be blank.', event)
     if len(trimmed) > max_len:
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} exceeds maximum length of {max_len}.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} exceeds maximum length of {max_len}.', event)
     return trimmed, None
 
 
-def validate_optional_str(body, field, max_len):
+def validate_optional_str(body, field, max_len, event):
     if field not in body or body[field] is None:
         return '', None
     val = body[field]
     if not isinstance(val, str):
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a string.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a string.', event)
     trimmed = val.strip()
     if len(trimmed) > max_len:
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} exceeds maximum length of {max_len}.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} exceeds maximum length of {max_len}.', event)
     return trimmed, None
 
 
-def validate_decimal(raw_val, field, quant, allow_zero=True):
+def validate_decimal(raw_val, field, quant, event, allow_zero=True):
     if raw_val is None or isinstance(raw_val, bool) or not isinstance(raw_val, (int, float, Decimal)):
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a valid number.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a valid number.', event)
     try:
         dec = Decimal(str(raw_val))
     except InvalidOperation:
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a valid number.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a valid number.', event)
 
     if dec.is_nan() or dec.is_infinite():
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a finite number.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be a finite number.', event)
 
     if allow_zero and dec < 0:
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} cannot be negative.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} cannot be negative.', event)
     if not allow_zero and dec <= 0:
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be greater than 0.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} must be greater than 0.', event)
 
     quantized = dec.quantize(quant, rounding=ROUND_HALF_UP)
     if quantized != dec:
-        return None, error_response(400, 'VALIDATION_ERROR', f'{field} exceeds allowed decimal precision.')
+        return None, error_response(400, 'VALIDATION_ERROR', f'{field} exceeds allowed decimal precision.', event)
     return quantized, None
 
 
@@ -794,7 +805,7 @@ def compute_request_hash(body_dict):
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
-def check_idempotency(workshop_id, idem_sk, req_hash):
+def check_idempotency(workshop_id, idem_sk, req_hash, event):
     resp = inventory_table.get_item(
         Key={'PK': f'WORKSHOP#{workshop_id}', 'SK': idem_sk}
     )
@@ -802,8 +813,8 @@ def check_idempotency(workshop_id, idem_sk, req_hash):
     if not record:
         return None
     if record.get('requestHash') != req_hash:
-        return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key was already used with a different request payload.')
-    return respond(int(record['statusCode']), json.loads(record['responseBody']))
+        return error_response(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key was already used with a different request payload.', event)
+    return respond(int(record['statusCode']), json.loads(record['responseBody']), event)
 
 
 def build_idempotency_record(workshop_id, idem_sk, req_hash, status_code, payload):
@@ -876,13 +887,5 @@ def json_default(obj):
     return str(obj)
 
 
-def error_response(status_code, code, message):
-    return respond(status_code, {'code': code, 'message': message})
-
-
-def respond(status_code, body):
-    return {
-        'statusCode': status_code,
-        'headers': HEADERS,
-        'body': json.dumps(body, default=json_default),
-    }
+def error_response(status_code, code, message, event):
+    return respond(status_code, {'code': code, 'message': message}, event)

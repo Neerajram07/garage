@@ -277,6 +277,7 @@ import os
 import json
 from decimal import Decimal
 import calendar
+from urllib.parse import unquote
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -475,6 +476,7 @@ import os
 import json
 from decimal import Decimal
 import calendar
+from urllib.parse import unquote
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -1274,6 +1276,7 @@ import os
 import json
 from decimal import Decimal
 import calendar
+from urllib.parse import unquote
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -1288,7 +1291,7 @@ def lambda_handler(event, context):
     try:
         workshop_id, user_sub = get_claims_and_validate(event)
 
-        cycle_id = event['pathParameters']['cycleId']
+        cycle_id = unquote(event['pathParameters']['cycleId'])
         parts    = cycle_id.split('#')
         if len(parts) != 2:
             return respond(400, {'message': 'Invalid cycleId. Expected WorkshopID#YYYY-MM', 'code': 'INVALID_CYCLE_ID'})
@@ -1429,6 +1432,7 @@ import boto3
 import os
 import json
 from decimal import Decimal
+from urllib.parse import unquote
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 
@@ -1441,7 +1445,7 @@ def lambda_handler(event, context):
     try:
         workshop_id, user_sub = get_claims_and_validate(event)
 
-        cycle_id = event['pathParameters']['cycleId']
+        cycle_id = unquote(event['pathParameters']['cycleId'])
         parts    = cycle_id.split('#')
         if len(parts) != 2:
             return respond(400, {'message': 'Invalid cycleId. Expected WorkshopID#YYYY-MM', 'code': 'INVALID_CYCLE_ID'})
@@ -1527,6 +1531,7 @@ import os
 import json
 from decimal import Decimal
 import calendar
+from urllib.parse import unquote
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -1541,7 +1546,7 @@ def lambda_handler(event, context):
     try:
         workshop_id, user_sub = get_claims_and_validate(event)
 
-        cycle_id = event['pathParameters']['cycleId']
+        cycle_id = unquote(event['pathParameters']['cycleId'])
         parts    = cycle_id.split('#')
         if len(parts) != 2:
             return respond(400, {'message': 'Invalid cycleId. Expected WorkshopID#YYYY-MM', 'code': 'INVALID_CYCLE_ID'})
@@ -2452,6 +2457,7 @@ import os
 import json
 from decimal import Decimal
 import calendar
+from urllib.parse import unquote
 from datetime import datetime, timezone
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
